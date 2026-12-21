@@ -11,7 +11,7 @@ through their original automatic updater. The per-user install location and
 application ID are retained; no second installation is needed. Builds are
 currently unsigned, so verify the GitHub release and its SHA-256 before installing.
 
-## Current source features (0.6.1)
+## Current source features (0.7)
 
 - Native Windows disk/volume discovery and proportional partition display.
 - Read-only native batched directory enumeration (FILE_ID_EXTD_DIR_INFO),
@@ -39,8 +39,7 @@ currently unsigned, so verify the GitHub release and its SHA-256 before installi
 - Read-only sequential and random file-level throughput and latency tests.
 
 - Read-only volume cluster allocation heatmap (elevation may be required).
-- Windows Storage provider resize preview, with protected/ambiguous targets
-  blocked. No actual partition operation can be executed.
+- Windows Storage provider partition resize, volume label and drive-letter changes, with protected/ambiguous targets blocked and exact identity revalidated after explicit administrator approval.
 - Separate CI-only disposable VHD validation of provider operations.
 
 - Filename extension filters and explicit non-overwriting CSV report export.
@@ -48,12 +47,11 @@ currently unsigned, so verify the GitHub release and its SHA-256 before installi
   the snapshot stale when changes occur. No persistent background service.
 - Larger automated equal-scope performance fixture and peak working set
   reporting from the Windows CLI.
-- An experimental, independently elevated typed-operation helper is built
-  for isolated VHDX/VHD testing, but not distributed in the installer yet.
+- A separate elevated helper handles typed partition requests, tested before each release on a disposable VHD.
 
 ## Important limitations
 
-Read-only: no partition modification, file deletion or raw disk writes.
+Scans, health, map and benchmarks are read-only. Partition writes are limited to resize, label, and drive-letter operations on healthy, mounted, unencrypted GPT NTFS data partitions on non-system disks. Create, format, delete, MBR and system disks are not supported. Back up before any change: no guaranteed rollback. No file deletion or raw disk writes.
 The direct MFT reader is experimental and not the production size scanner.
 Incremental updates currently handle only existing unaliased file data changes on a stable full-volume NTFS index with an accessible journal; namespace changes, journal gaps, unknown IDs and subfolder scans require a full rescan. There is no background service. File throughput tests use the OS cache, not raw or uncached disk benchmarks. Unknown allocation is not fabricated; known allocation counts each valid
 file identity once per scan. Folder-attributed allocation is not reclaimable
@@ -91,7 +89,7 @@ cargo build --release --bins
 
 GitHub Actions tests on Windows, builds release executables and Inno Setup
 installer, smoke-tests installer and uninstaller, uploads checksums and
-publishes only when Cargo.toml contains a new stable version. A failed build
+publishes only when Cargo.toml contains a new stable version. A failed build or disposable VHD partition validation
 cannot publish. The existing binary names remain internal compatibility names.
 
 Keep scan history and indexes local; no file contents or telemetry are uploaded.

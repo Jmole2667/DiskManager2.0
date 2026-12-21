@@ -29,6 +29,7 @@ UninstallDisplayIcon={app}\moledisk.exe
 [Files]
 Source: "..\target\release\moledisk.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\target\release\md-bench.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\target\release\df-admin.exe"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\DiskForge"; Filename: "{app}\moledisk.exe"

@@ -78,7 +78,12 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Helper letter failed' }
     $after=Get-Partition -DiskNumber $d.Number -PartitionNumber $current.PartitionNumber
     if ($after.Guid -ne $p.Guid -or $after.DriveLetter -ne $letter -or (Get-Item -LiteralPath "$($letter):\test.bin").Length -ne 65536) { throw 'Letter verification failed' }
-    Write-Host 'VHD fixture: actual helper resized, renamed and changed drive letter; fixture file preserved.' 
+    $r=@{target=@{diskNumber=[uint32]$d.Number;partitionNumber=[uint32]$after.PartitionNumber;model=[string]$d.FriendlyName;diskId=[string]$d.UniqueId;partitionId=[string]$after.Guid;offset=([uint64]$after.Offset+1);size=[uint64]$after.Size;diskSize=[uint64]$d.Size;minimum=$null;maximum=$null;blocked=$false;reason=""};operation=@{kind="label";value="MUST_NOT_CHANGE"}}
+    $json=$r|ConvertTo-Json -Compress -Depth 4
+    $hex=[Convert]::ToHexString([Text.Encoding]::UTF8.GetBytes($json))
+    & target/release/df-admin.exe --ci-request $path $hex
+    if ($LASTEXITCODE -eq 0 -or (Get-Volume -Partition $after).FileSystemLabel -ne 'DFRename') { throw 'Stale partition request was not rejected' }
+    Write-Host 'VHD fixture: actual helper resized, renamed and changed drive letter; stale request rejected; fixture file preserved.'  
 } finally {
     if (Test-Path -LiteralPath $path) {
         try { Dismount-DiskImage -ImagePath $path -ErrorAction Stop | Out-Null } catch { Write-Warning $_ }

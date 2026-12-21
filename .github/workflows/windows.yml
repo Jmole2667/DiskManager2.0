@@ -66,6 +66,9 @@ jobs:
               Write-Host "$engine : $($csv -join '; ')"
             }
           } finally { Remove-Item -LiteralPath $root -Recurse -Force }
+      - name: Partition helper gate on disposable VHD
+        shell: pwsh
+        run: ./tests/disposable-vhd.ps1
       - name: Build installer
         shell: pwsh
         env:
@@ -86,7 +89,7 @@ jobs:
           $setup = (Resolve-Path dist\DiskForge-Setup.exe).Path
           $proc = Start-Process $setup -ArgumentList @('/SP-', '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', ('/DIR="' + $dest + '"')) -PassThru -Wait
           if ($proc.ExitCode -ne 0) { throw "Installer exit code: $($proc.ExitCode)" }
-          foreach ($file in @('moledisk.exe', 'md-bench.exe')) {
+          foreach ($file in @('moledisk.exe', 'md-bench.exe', 'df-admin.exe')) {
             $installed = Join-Path $dest $file
             if (-not (Test-Path $installed)) { throw "Missing installed file: $file" }
             if ((Get-FileHash $installed).Hash -ne (Get-FileHash "target/release/$file").Hash) { throw "Installed file mismatch: $file" }
@@ -141,6 +144,6 @@ jobs:
           fi
           (cd dist && sha256sum -c DiskForge-Setup.exe.sha256 && sha256sum -c MoleDisk-Setup.exe.sha256)
           gh release create "$tag" --target "$COMMIT" --title "DiskForge $tag" --draft \
-            --notes "Windows x64 per-user installer. Read-only native scanner, optional cached index, conservative NTFS journal replay, SHA-256 duplicate verification, device health, file read benchmark, allocation heatmap, resize preview, CSV export, extension filter and experimental NTFS diagnostics. Unsigned executable." \
+            --notes "Windows x64 per-user installer. Read-only native scanner, optional cached index, conservative NTFS journal replay, SHA-256 duplicate verification, device health, file read benchmark, allocation heatmap, CSV export, bounded partition resize, drive letter and label changes through an elevated helper tested on a disposable VHD, plus experimental NTFS diagnostics. Unsigned executable." \
             dist/DiskForge-Setup.exe dist/DiskForge-Setup.exe.sha256 dist/MoleDisk-Setup.exe dist/MoleDisk-Setup.exe.sha256
           gh release edit "$tag" --draft=false --latest

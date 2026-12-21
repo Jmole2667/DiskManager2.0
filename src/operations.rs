@@ -119,3 +119,43 @@ mod tests{
     }
 }
 
+// Launch and wait for the separate, minimal elevated binary. There is no
+// privileged background service; UAC and a second default-No confirmation
+// occur per request.
+#[cfg(windows)]
+pub fn launch(r:&Request)->io::Result<()>{
+    use std::{ffi::c_void,os::windows::ffi::OsStrExt,ptr};
+    type Handle=*mut c_void;
+    #[repr(C)]
+    struct ExecInfo{
+        size:u32,mask:u32,hwnd:Handle,verb:*const u16,file:*const u16,parameters:*const u16,directory:*const u16,
+        show:i32,instance:Handle,id_list:*mut c_void,class:*const u16,key:Handle,hotkey:u32,icon:Handle,process:Handle,
+    }
+    #[link(name="shell32")]extern "system"{fn ShellExecuteExW(info:*mut ExecInfo)->i32;}
+    #[link(name="kernel32")]extern "system"{
+        fn WaitForSingleObject(handle:Handle,ms:u32)->u32;
+        fn GetExitCodeProcess(process:Handle,exit:*mut u32)->i32;
+        fn CloseHandle(handle:Handle)->i32;
+    }
+    #[link(name="ole32")]extern "system"{fn CoInitializeEx(reserved:*mut c_void,mode:u32)->i32;fn CoUninitialize();}
+    struct Com;
+    impl Drop for Com{fn drop(&mut self){unsafe{CoUninitialize();}}}
+    let hr=unsafe{CoInitializeEx(ptr::null_mut(),2|4)};
+    if hr<0{return Err(io::Error::other(format!("COM initialization failed: {hr:#x}")));}let _com=Com;
+    let current=std::env::current_exe()?;
+    let exe=current.parent().ok_or_else(||io::Error::other("Missing executable directory"))?.join("df-admin.exe");
+    if !exe.is_file(){return Err(io::Error::other("Elevated helper unavailable; install the latest DiskForge release"));}
+    let exe:Vec<u16>=exe.as_os_str().encode_wide().chain(Some(0)).collect();
+    let verb:Vec<u16>="runas".encode_utf16().chain(Some(0)).collect();
+    let params:Vec<u16>=format!("--request {}",r.encode()?).encode_utf16().chain(Some(0)).collect();
+    let mut info:ExecInfo=unsafe{std::mem::zeroed()};
+    info.size=std::mem::size_of::<ExecInfo>()as u32;info.mask=0x40|0x100;info.verb=verb.as_ptr();info.file=exe.as_ptr();info.parameters=params.as_ptr();info.show=1;
+    if unsafe{ShellExecuteExW(&mut info)}==0{return Err(io::Error::last_os_error());}
+    if info.process.is_null(){return Err(io::Error::other("Elevated operation status unavailable; inspect Disk Management before retrying"));}
+    let wait=unsafe{WaitForSingleObject(info.process,u32::MAX)};let mut code=1u32;
+    let ok=unsafe{GetExitCodeProcess(info.process,&mut code)};unsafe{CloseHandle(info.process);}
+    if wait!=0||ok==0||code!=0{return Err(io::Error::other("Operation cancelled or not verified. Refresh and inspect Disk Management before retrying."));}
+    Ok(())
+}
+#[cfg(not(windows))]
+pub fn launch(_: &Request)->io::Result<()>{Err(io::Error::other("Windows required"))}

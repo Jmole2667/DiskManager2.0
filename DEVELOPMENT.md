@@ -12,10 +12,9 @@ disk for destructive tests.
 | 0.4 | Local persisted index, conservative journal reconciliation, adaptive workers, read-only file benchmark, cache controls | Reconciliation testing, invalidation, privacy |
 | 0.5 | Physical allocation map, partition operation planning, benchmark optimisation | Cold/warm equal-scope comparisons, ETW profiling |
 | 0.6 | Extension filtering, CSV export, live journal staleness monitor, isolated typed operation helper, bigger benchmarks | Supported/unsupported reporting |
-| 0.7+ | Safe partition management via Windows Storage Management API | Explicit preview, protected volumes blocked, fresh disk identity revalidation, destructive tests only on disposable VHDX; no blind raw writes |
+| 0.7 | Resize, volume label and drive letter via validated elevated Windows Storage provider helper | Explicit preview, protected volumes blocked, fresh disk identity revalidation, destructive tests only on disposable VHDX; no blind raw writes |
 
-Future stages are not delivered just because they appear here. Treat every
-release as read-only until the partition operation test gate passes. Use an
+Future stages are not delivered just because they appear here. Partition operations are available only after the disposable VHD gate passes; all scanning stays read-only. Use an
 optional narrow elevated helper rather than an always-privileged GUI. Preserve
 backward compatibility for the updater and never downgrade or replace a
 published release.

@@ -1,5 +1,4 @@
-// This binary is built and tested in 0.6 but deliberately NOT installed until
-// the disposable VHD integration gate passes. It never executes arbitrary scripts.
+// This narrow binary is installed only after the disposable VHD integration gate passes. It never executes arbitrary scripts.
 #[cfg(windows)]
 fn main(){
     use moledisk::{operations::{Request,Operation},planner};
@@ -10,10 +9,15 @@ fn main(){
         unsafe{MessageBoxW(std::ptr::null_mut(),w(body).as_ptr(),w(title).as_ptr(),flags)}
     }
     let a:Vec<_>=std::env::args().collect();
-    let ci=a.get(1).is_some_and(|s|s=="--ci-vhd");
+    let ci=a.get(1).is_some_and(|s|s=="--ci-vhd"||s=="--ci-request");
     let result=(||->std::io::Result<()>{
         if ci{
-            if a.len()!=7||!std::env::var("GITHUB_ACTIONS").is_ok_and(|x|x=="true"){return Err(std::io::Error::other("CI fixture only"));}
+            if !std::env::var("GITHUB_ACTIONS").is_ok_and(|x|x=="true"){return Err(std::io::Error::other("CI fixture only"));}
+            if a[1]=="--ci-request"{
+                if a.len()!=4{return Err(std::io::Error::other("CI request format"));}
+                return moledisk::operations::apply(&Request::decode(&a[3])?,Some(Path::new(&a[2])));
+            }
+            if a.len()!=7{return Err(std::io::Error::other("CI fixture format"));}
             let disk=a[3].parse::<u32>().map_err(std::io::Error::other)?;let part=a[4].parse::<u32>().map_err(std::io::Error::other)?;
             let operation=match a[5].as_str(){
                 "resize"=>Operation::Resize(a[6].parse::<u64>().map_err(std::io::Error::other)?),

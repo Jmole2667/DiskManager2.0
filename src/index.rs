@@ -98,7 +98,16 @@ pub fn build(root:&Path,engine:Engine,p:Arc<Progress>,cancel:Arc<AtomicBool>)->I
     #[cfg(not(windows))] let start_journal:Option<(String,crate::journal::Checkpoint)>=None;
     // Keep the I/O worker pool independent of search and UI threads. Avoid
     // unbounded random seeks on rotating media.
-    #[cfg(windows)] let seek=crate::native::root_seek_penalty(&root);
+    #[cfg(windows)] let seek={
+        // Media identification occasionally blocks in the storage driver.
+        // Do not delay first scan work by hundreds of milliseconds.
+        static PROBE:AtomicBool=AtomicBool::new(false);
+        if PROBE.compare_exchange(false,true,Ordering::AcqRel,Ordering::Relaxed).is_ok(){
+            let path=root.clone();let(tx,rx)=std::sync::mpsc::channel();
+            std::thread::spawn(move||{let r=crate::native::root_seek_penalty(&path);PROBE.store(false,Ordering::Release);let _=tx.send(r);});
+            rx.recv_timeout(std::time::Duration::from_millis(12)).ok().flatten()
+        }else{None}
+    };
     #[cfg(not(windows))] let seek:Option<bool>=None;
     let cores=std::thread::available_parallelism().map(|x|x.get()).unwrap_or(2);
     let worker_count=match seek{Some(true)=>cores.min(2),Some(false)=>cores.min(12),None=>cores.min(4)}.max(1);

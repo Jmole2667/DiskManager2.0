@@ -1,5 +1,5 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
-use moledisk::{model,scan,index,history,duplicates,health,cache,readbench,allocation,planner,export};
+use moledisk::{model,scan,index,history,duplicates,health,cache,readbench,allocation,planner,export,operations};
 #[cfg(windows)] mod updater;
 #[cfg(windows)] use moledisk::native;
 use eframe::egui::{self,Color32,RichText,Sense,Vec2};
@@ -29,7 +29,8 @@ struct App {
     cache_path:Option<PathBuf>,cache_rx:Option<Receiver<Result<(Index,cache::Replay),String>>>,
     cache_save_rx:Option<Receiver<Result<(),String>>>,cache_status:String,cache_enabled:bool,cached:bool,watch_rx:Option<Receiver<Result<bool,String>>>,watch_next:Instant,watch_enabled:bool,
     map_drive:String,map_rx:Option<Receiver<Result<(String,allocation::Map),String>>>,map_result:Option<Result<(String,allocation::Map),String>>,map_cancel:Arc<AtomicBool>,
-    plan_disk:String,plan_part:String,plan_size:String,plan_rx:Option<Receiver<Result<planner::Target,String>>>,plan_target:Option<Result<planner::Target,String>>,
+    plan_disk:String,plan_part:String,plan_size:String,plan_rx:Option<Receiver<Result<planner::Target,String>>>,plan_target:Option<Result<planner::Target,String>>,operation:usize,plan_value:String,plan_confirm:bool,
+    op_rx:Option<Receiver<Result<(),String>>>,op_status:String,
     read_rx:Option<Receiver<Result<readbench::ResultSet,String>>>,read_result:Option<Result<readbench::ResultSet,String>>,
     history:history::History,history_path:Option<PathBuf>,history_status:String,save_history:bool,
     bench_path:String,bench_rx:Option<Receiver<Vec<BenchResult>>>,bench_results:Vec<BenchResult>,bench_cancel:Arc<AtomicBool>,
@@ -157,7 +158,7 @@ impl App{
             progress:Arc::new(Progress::default()),cancel:Arc::new(AtomicBool::new(false)),engine:Engine::Auto,folder:0,child_sort:vec![],
             search_term:String::new(),extension:String::new(),export_path:String::new(),export_status:String::new(),export_rx:None,min_mb:"0".into(),search_rx:None,hits:vec![],dup_rx:None,dup_result:None,dup_cancel:Arc::new(AtomicBool::new(false)),health_rx:None,health_result:vec![],cache_path,cache_rx:None,cache_save_rx:None,cache_status:String::new(),cache_enabled,cached:false,watch_rx:None,watch_next:Instant::now()+Duration::from_secs(30),watch_enabled:false,read_rx:None,read_result:None,history,history_path,history_status,save_history,
             map_drive:"C:".into(),map_rx:None,map_result:None,map_cancel:Arc::new(AtomicBool::new(false)),
-            plan_disk:"0".into(),plan_part:"1".into(),plan_size:String::new(),plan_rx:None,plan_target:None,
+            plan_disk:"0".into(),plan_part:"1".into(),plan_size:String::new(),plan_rx:None,plan_target:None,operation:0,plan_value:String::new(),plan_confirm:false,op_rx:None,op_status:String::new(),
             bench_path:String::new(),bench_rx:None,bench_results:vec![],bench_cancel:Arc::new(AtomicBool::new(false)),
             #[cfg(windows)] updates:Updates::new(),};
         a.refresh(cc.egui_ctx.clone());if a.cache_enabled{a.load_cache(cc.egui_ctx.clone());}a
@@ -172,7 +173,7 @@ impl App{
         });
     }
     fn start_scan(&mut self,ctx:egui::Context){
-        if self.scan_rx.is_some()||self.bench_rx.is_some()||self.dup_rx.is_some()||self.cache_rx.is_some()||self.read_rx.is_some()||self.scan_path.trim().is_empty(){return;}
+        if self.op_rx.is_some()||self.scan_rx.is_some()||self.bench_rx.is_some()||self.dup_rx.is_some()||self.cache_rx.is_some()||self.read_rx.is_some()||self.scan_path.trim().is_empty(){return;}
         self.watch_rx=None;self.scan_result=None;self.cached=false;self.dup_result=None;self.hits.clear();self.search_rx=None;self.folder=0;self.child_sort.clear();
         self.progress=Arc::new(Progress::default());self.cancel=Arc::new(AtomicBool::new(false));
         let p=self.progress.clone();let cancel=self.cancel.clone();let path=PathBuf::from(self.scan_path.trim());
@@ -202,7 +203,7 @@ impl App{
     }
     fn verify_duplicates(&mut self,ctx:egui::Context){
         let Some(i)=self.scan_result.clone()else{return;};
-        if self.cached||self.dup_rx.is_some()||self.scan_rx.is_some()||self.bench_rx.is_some()||self.cache_rx.is_some()||self.read_rx.is_some(){return;}
+        if self.op_rx.is_some()||self.cached||self.dup_rx.is_some()||self.scan_rx.is_some()||self.bench_rx.is_some()||self.cache_rx.is_some()||self.read_rx.is_some(){return;}
         let min=self.min_mb.parse::<u64>().unwrap_or(1).saturating_mul(1024*1024).max(1);
         self.dup_cancel=Arc::new(AtomicBool::new(false));let cancel=self.dup_cancel.clone();
         let(tx,rx)=mpsc::channel();self.dup_rx=Some(rx);self.dup_result=None;
@@ -220,13 +221,13 @@ impl App{
         });
     }
     fn save_cache(&mut self,ctx:egui::Context){
-        if self.cache_save_rx.is_some()||self.cached{return;}
+        if self.op_rx.is_some()||self.cache_save_rx.is_some()||self.cached{return;}
         let(Some(path),Some(i))=(self.cache_path.clone(),self.scan_result.clone())else{return;};
         let(tx,rx)=mpsc::channel();self.cache_save_rx=Some(rx);self.cache_status="Saving local index…".into();
         std::thread::spawn(move||{let r=cache::save(&path,&i).map_err(|e|e.to_string());let _=tx.send(r);ctx.request_repaint();});
     }
     fn load_cache(&mut self,ctx:egui::Context){
-        if self.cache_rx.is_some()||self.scan_rx.is_some()||self.dup_rx.is_some()||self.cache_save_rx.is_some()||self.bench_rx.is_some()||self.read_rx.is_some(){return;}
+        if self.op_rx.is_some()||self.cache_rx.is_some()||self.scan_rx.is_some()||self.dup_rx.is_some()||self.cache_save_rx.is_some()||self.bench_rx.is_some()||self.read_rx.is_some(){return;}
         let Some(path)=self.cache_path.clone()else{return;};if !path.exists(){self.cache_status="No saved index".into();return;}
         self.watch_rx=None;let(tx,rx)=mpsc::channel();self.cache_rx=Some(rx);self.cache_status="Loading and validating saved index…".into();
         std::thread::spawn(move||{
@@ -252,13 +253,13 @@ impl App{
         ctx.request_repaint_after(Duration::from_secs(30));
     }
     fn read_benchmark(&mut self,ctx:egui::Context){
-        if self.read_rx.is_some()||self.bench_rx.is_some()||self.scan_rx.is_some()||self.dup_rx.is_some()||self.cache_rx.is_some(){return;}
+        if self.op_rx.is_some()||self.read_rx.is_some()||self.bench_rx.is_some()||self.scan_rx.is_some()||self.dup_rx.is_some()||self.cache_rx.is_some(){return;}
         self.bench_cancel=Arc::new(AtomicBool::new(false));let cancel=self.bench_cancel.clone();
         let path=PathBuf::from(self.bench_path.trim());let(tx,rx)=mpsc::channel();self.read_rx=Some(rx);self.read_result=None;
         std::thread::spawn(move||{let r=readbench::run(&path,1024*1024*1024,&cancel).map_err(|e|e.to_string());let _=tx.send(r);ctx.request_repaint();});
     }
     fn benchmark(&mut self,ctx:egui::Context){
-        if self.bench_rx.is_some()||self.scan_rx.is_some()||self.dup_rx.is_some()||self.read_rx.is_some()||self.cache_rx.is_some()||self.bench_path.trim().is_empty(){return;}
+        if self.op_rx.is_some()||self.bench_rx.is_some()||self.scan_rx.is_some()||self.dup_rx.is_some()||self.read_rx.is_some()||self.cache_rx.is_some()||self.bench_path.trim().is_empty(){return;}
         let path=PathBuf::from(self.bench_path.trim());
         self.bench_cancel=Arc::new(AtomicBool::new(false));let cancel=self.bench_cancel.clone();
         let(tx,rx)=mpsc::channel();self.bench_rx=Some(rx);self.bench_results.clear();
@@ -273,7 +274,7 @@ impl App{
         });
     }
     fn start_map(&mut self,ctx:egui::Context){
-        if self.map_rx.is_some(){return;}
+        if self.map_rx.is_some()||self.op_rx.is_some(){return;}
         let drive=self.map_drive.trim().to_owned();self.map_cancel=Arc::new(AtomicBool::new(false));
         let cancel=self.map_cancel.clone();let(tx,rx)=mpsc::channel();self.map_rx=Some(rx);self.map_result=None;
         std::thread::spawn(move||{
@@ -283,11 +284,11 @@ impl App{
         });
     }
     fn query_plan(&mut self,ctx:egui::Context){
-        if self.plan_rx.is_some(){return;}
+        if self.plan_rx.is_some()||self.op_rx.is_some(){return;}
         let(Ok(disk),Ok(part))=(self.plan_disk.trim().parse::<u32>(),self.plan_part.trim().parse::<u32>())else{
             self.plan_target=Some(Err("Enter numeric disk and partition numbers".into()));return;
         };
-        let(tx,rx)=mpsc::channel();self.plan_rx=Some(rx);self.plan_target=None;self.plan_size.clear();
+        let(tx,rx)=mpsc::channel();self.plan_rx=Some(rx);self.plan_target=None;self.plan_size.clear();self.plan_value.clear();self.plan_confirm=false;
         std::thread::spawn(move||{let _=tx.send(planner::query(disk,part).map_err(|e|e.to_string()));ctx.request_repaint();});
     }
     fn map_ui(&mut self,ui:&mut egui::Ui,ctx:&egui::Context){
@@ -316,16 +317,26 @@ impl App{
             }
         }}
     }
+    fn launch_operation(&mut self,r:operations::Request,ctx:egui::Context){
+        if self.op_rx.is_some()||self.scan_rx.is_some()||self.bench_rx.is_some()||self.read_rx.is_some()||self.dup_rx.is_some()||self.map_rx.is_some()||self.cache_rx.is_some()||self.cache_save_rx.is_some(){return;}
+        if !self.plan_confirm{return;}
+        self.plan_confirm=false;self.plan_target=None;self.op_status="Waiting for administrator approval and provider verification…".into();
+        self.watch_rx=None;self.cached=self.scan_result.is_some();self.cache_status="Partition operation requested; refresh scan to verify current contents.".into();self.hits.clear();self.dup_result=None;self.search_rx=None;
+        let(tx,rx)=mpsc::channel();self.op_rx=Some(rx);
+        std::thread::spawn(move||{let _=tx.send(operations::launch(&r).map_err(|e|e.to_string()));ctx.request_repaint();});
+    }
     fn planner_ui(&mut self,ui:&mut egui::Ui,ctx:&egui::Context){
-        ui.heading("Partition resize planner");
-        ui.label("Preview only. Uses Windows-supported size limits, blocks protected disks, and never modifies a partition.");
+        ui.heading("Partition operations");
+        ui.label("Healthy, unencrypted, non-system GPT NTFS data partitions only. Windows validates changes; every request requires elevation and a second confirmation.");
+        if !self.op_status.is_empty(){ui.label(&self.op_status);}
+        if self.op_rx.is_some(){ui.spinner();return;}
         ui.horizontal_wrapped(|ui|{
             ui.label("Disk");ui.add(egui::TextEdit::singleline(&mut self.plan_disk).desired_width(64.0));
             ui.label("Partition");ui.add(egui::TextEdit::singleline(&mut self.plan_part).desired_width(64.0));
             if ui.add_enabled(self.plan_rx.is_none(),egui::Button::new("Query partition")).clicked(){self.query_plan(ctx.clone());}
             if self.plan_rx.is_some(){ui.spinner();}
         });
-        if let Some(result)=&self.plan_target{match result{
+        if let Some(result)=self.plan_target.clone(){match result{
             Err(e)=>{ui.colored_label(Color32::LIGHT_YELLOW,e);},
             Ok(t)=>{card(ui,|ui|{
                 ui.heading(format!("Disk {} / Partition {} · {}",t.disk_number,t.partition_number,t.model));
@@ -333,20 +344,47 @@ impl App{
                 ui.label(RichText::new(format!("Disk ID: {}
 Partition ID: {}",t.disk_id,t.partition_id)).small().color(MUTED));
                 if t.blocked{ui.colored_label(Color32::LIGHT_YELLOW,format!("Blocked: {}",t.reason));return;}
-                if let(Some(min),Some(max))=(t.minimum,t.maximum){
+                if !t.reason.is_empty(){ui.colored_label(Color32::LIGHT_YELLOW,&t.reason);}
+                if ui.horizontal(|ui|{
+                    ui.selectable_value(&mut self.operation,0,"Resize").changed()|
+                    ui.selectable_value(&mut self.operation,1,"Label").changed()|
+                    ui.selectable_value(&mut self.operation,2,"Drive letter").changed()
+                }).inner{self.plan_confirm=false;self.plan_value.clear();}
+                let mut request=None;
+                if self.operation==0{if let(Some(min),Some(max))=(t.minimum,t.maximum){
                     ui.label(format!("Windows supports {} to {}",gib(min),gib(max)));
-                    ui.horizontal(|ui|{ui.label("Proposed size in MiB");ui.add(egui::TextEdit::singleline(&mut self.plan_size).desired_width(110.0));});
+                    ui.horizontal(|ui|{ui.label("Proposed size in MiB");if ui.add(egui::TextEdit::singleline(&mut self.plan_size).desired_width(110.0)).changed(){self.plan_confirm=false;}});
                     if let Some(bytes)=self.plan_size.parse::<u64>().ok().and_then(|x|x.checked_mul(1024*1024)){
-                        match planner::resize(t,bytes){
-                            Ok(p)=>{ui.label(RichText::new(format!("{:?} by {} → {}",p.direction,gib(p.delta),gib(p.size))).strong().color(ACCENT));ui.label("This is a hypothetical preview, not an executable operation.");},
+                        match planner::resize(&t,bytes){
+                            Ok(p)=>{ui.label(RichText::new(format!("{:?} by {} → {}",p.direction,gib(p.delta),gib(p.size))).strong().color(ACCENT));request=Some(operations::Request{target:t.clone(),operation:operations::Operation::Resize(p.size)});},
                             Err(e)=>{ui.colored_label(Color32::LIGHT_YELLOW,e.to_string());}
                         }
                     }
-                }else{ui.label("No supported resize range.");}
+                }else{ui.label("No supported resize range.");}}
+                else{
+                    ui.horizontal(|ui|{ui.label(if self.operation==1{"New volume label"}else{"New letter (D–Z)"});
+                        if ui.add(egui::TextEdit::singleline(&mut self.plan_value).desired_width(160.0)).changed(){self.plan_confirm=false;}});
+                    if self.operation==1{request=Some(operations::Request{target:t.clone(),operation:operations::Operation::Label(self.plan_value.clone())});}
+                    else if self.plan_value.len()==1{request=Some(operations::Request{target:t.clone(),operation:operations::Operation::Letter(self.plan_value.chars().next().unwrap().to_ascii_uppercase())});}
+                }
+                if let Some(r)=request{match r.validate(){
+                    Ok(())=>{
+                        ui.colored_label(Color32::LIGHT_YELLOW,"Back up data first. Resizing can cause data loss if interrupted; changing a letter can break shortcuts.");
+                        ui.checkbox(&mut self.plan_confirm,"I verified the target and understand the consequences");
+                        let idle=self.scan_rx.is_none()&&self.bench_rx.is_none()&&self.read_rx.is_none()&&self.dup_rx.is_none()&&self.map_rx.is_none()&&self.cache_rx.is_none()&&self.cache_save_rx.is_none();
+                        if ui.add_enabled(self.plan_confirm&&idle,egui::Button::new("Review & request administrator approval")).clicked(){self.launch_operation(r,ctx.clone());}
+                    },
+                    Err(e)=>{ui.colored_label(Color32::LIGHT_YELLOW,e.to_string());}
+                }}
             });}
         }}
     }
     fn poll(&mut self,ctx:&egui::Context){
+        if let Some(rx)=&self.op_rx{match rx.try_recv(){
+            Ok(r)=>{self.op_status=match r{Ok(())=>"Windows verified the change.".into(),Err(e)=>e};self.op_rx=None;self.refresh(ctx.clone());},
+            Err(mpsc::TryRecvError::Disconnected)=>{self.op_status="Operation status unavailable. Inspect Disk Management before retrying.".into();self.op_rx=None;},
+            Err(mpsc::TryRecvError::Empty)=>{}
+        }}
         if let Some(rx)=&self.export_rx{match rx.try_recv(){Ok(r)=>{self.export_status=match r{Ok(())=>"CSV saved (existing files never replaced)".into(),Err(e)=>format!("CSV export failed: {e}")};self.export_rx=None;},Err(mpsc::TryRecvError::Disconnected)=>{self.export_rx=None;},Err(mpsc::TryRecvError::Empty)=>{}}}
         if let Some(rx)=&self.map_rx{match rx.try_recv(){Ok(r)=>{self.map_result=Some(r);self.map_rx=None;},Err(mpsc::TryRecvError::Disconnected)=>{self.map_rx=None;},Err(mpsc::TryRecvError::Empty)=>{}}}
         if let Some(rx)=&self.plan_rx{match rx.try_recv(){Ok(r)=>{self.plan_target=Some(r);self.plan_rx=None;},Err(mpsc::TryRecvError::Disconnected)=>{self.plan_rx=None;},Err(mpsc::TryRecvError::Empty)=>{}}}
@@ -426,7 +464,7 @@ Partition ID: {}",t.disk_id,t.partition_id)).small().color(MUTED));
         });});
         ui.label(RichText::new(format!("Inventory refreshed in {} ms",s.elapsed_ms)).small().color(MUTED));
         for warning in &s.warnings{ui.colored_label(Color32::LIGHT_YELLOW,warning);}
-        let mut request=None;
+        let mut request=None;let mut manage=None;
         egui::ScrollArea::vertical().show(ui,|ui|{
             for d in &s.disks{card(ui,|ui|{
                 ui.horizontal(|ui|{ui.label(RichText::new(format!("Disk {}  ·  {}",d.number,d.model)).strong());ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{ui.label(if d.length>0{gib(d.length)}else{"Size unknown".into()});});});
@@ -436,7 +474,7 @@ Partition ID: {}",t.disk_id,t.partition_id)).small().color(MUTED));
                 }
                 if let Some(e)=&d.error{ui.colored_label(Color32::LIGHT_YELLOW,e);}
                 if self.tab==Tab::Disks && d.layout_known{
-                    for p in &d.partitions{ui.horizontal(|ui|{ui.label(format!("#{} · {}",p.number,if p.name.is_empty(){&p.style}else{&p.name}));ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{ui.label(format!("{}  ·  offset {}",gib(p.length),gib(p.start)));});});}
+                    for p in &d.partitions{ui.horizontal(|ui|{ui.label(format!("#{} · {}",p.number,if p.name.is_empty(){&p.style}else{&p.name}));ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{if ui.button("Manage").clicked(){manage=Some((d.number,p.number));}ui.label(format!("{}  ·  offset {}",gib(p.length),gib(p.start)));});});}
                 }
             });}
             if s.disks.is_empty(){ui.label("No physical disks were discovered.");}
@@ -447,6 +485,7 @@ Partition ID: {}",t.disk_id,t.partition_id)).small().color(MUTED));
                 for v in s.volumes.iter().filter(|v|v.mounts.is_empty()){volume_row(ui,v);}
             });}
         });
+        if let Some((d,p))=manage{self.plan_disk=d.to_string();self.plan_part=p.to_string();self.tab=Tab::Planner;self.query_plan(ctx.clone());}
         if let Some(path)=request{self.scan_path=path;self.tab=Tab::Space;self.start_scan(ctx.clone());}
     }
     fn space(&mut self,ui:&mut egui::Ui,ctx:&egui::Context){
@@ -647,9 +686,9 @@ Partition ID: {}",t.disk_id,t.partition_id)).small().color(MUTED));
         });
         card(ui,|ui|{
             ui.heading("Updates");ui.label(concat!("DiskForge ",env!("CARGO_PKG_VERSION")));
-            #[cfg(windows)] self.updates.ui(ui,ctx,self.scan_rx.is_none()&&self.bench_rx.is_none()&&self.dup_rx.is_none()&&self.health_rx.is_none()&&self.cache_rx.is_none()&&self.cache_save_rx.is_none()&&self.read_rx.is_none()&&self.map_rx.is_none()&&self.plan_rx.is_none()&&self.export_rx.is_none()&&self.watch_rx.is_none());
+            #[cfg(windows)] self.updates.ui(ui,ctx,self.scan_rx.is_none()&&self.bench_rx.is_none()&&self.dup_rx.is_none()&&self.health_rx.is_none()&&self.cache_rx.is_none()&&self.cache_save_rx.is_none()&&self.read_rx.is_none()&&self.map_rx.is_none()&&self.plan_rx.is_none()&&self.export_rx.is_none()&&self.watch_rx.is_none()&&self.op_rx.is_none());
             ui.hyperlink_to("GitHub repository","https://github.com/Jmole2667/DiskManager2.0");
-            ui.label(RichText::new("Read-only build. No partition writes, file deletion, or telemetry.").color(MUTED));
+            ui.label(RichText::new("Scan and diagnostics are read-only. Partition changes require an elevated helper; no file deletion or telemetry.").color(MUTED));
         });
     }
 }
@@ -730,8 +769,11 @@ fn treemap(ui:&mut egui::Ui,idx:&Index,children:&[usize])->Option<usize>{
 impl eframe::App for App{
     fn update(&mut self,ctx:&egui::Context,_frame:&mut eframe::Frame){
         self.poll(ctx);self.watch_index(ctx);
-        #[cfg(windows)] self.updates.tick(ctx,self.inventory_rx.is_none()&&self.scan_rx.is_none()&&(self.scan_result.is_none()||self.cached||(self.cache_enabled&&self.cache_status=="Local index saved"))&&self.bench_rx.is_none()&&self.dup_rx.is_none()&&self.health_rx.is_none()&&self.cache_rx.is_none()&&self.cache_save_rx.is_none()&&self.read_rx.is_none()&&self.map_rx.is_none()&&self.plan_rx.is_none()&&self.export_rx.is_none()&&self.watch_rx.is_none());
-        if self.inventory_rx.is_some()||self.scan_rx.is_some()||self.search_rx.is_some()||self.bench_rx.is_some()||self.dup_rx.is_some()||self.health_rx.is_some()||self.cache_rx.is_some()||self.cache_save_rx.is_some()||self.read_rx.is_some()||self.map_rx.is_some()||self.plan_rx.is_some()||self.export_rx.is_some()||self.watch_rx.is_some(){ctx.request_repaint_after(Duration::from_millis(150));}
+        if self.op_rx.is_some()&&ctx.input(|i|i.viewport().close_requested()){
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
+        #[cfg(windows)] self.updates.tick(ctx,self.inventory_rx.is_none()&&self.scan_rx.is_none()&&(self.scan_result.is_none()||self.cached||(self.cache_enabled&&self.cache_status=="Local index saved"))&&self.bench_rx.is_none()&&self.dup_rx.is_none()&&self.health_rx.is_none()&&self.cache_rx.is_none()&&self.cache_save_rx.is_none()&&self.read_rx.is_none()&&self.map_rx.is_none()&&self.plan_rx.is_none()&&self.export_rx.is_none()&&self.watch_rx.is_none()&&self.op_rx.is_none());
+        if self.inventory_rx.is_some()||self.scan_rx.is_some()||self.search_rx.is_some()||self.bench_rx.is_some()||self.dup_rx.is_some()||self.health_rx.is_some()||self.cache_rx.is_some()||self.cache_save_rx.is_some()||self.read_rx.is_some()||self.map_rx.is_some()||self.plan_rx.is_some()||self.export_rx.is_some()||self.watch_rx.is_some()||self.op_rx.is_some(){ctx.request_repaint_after(Duration::from_millis(150));}
         egui::SidePanel::left("navigation").exact_width(200.0).resizable(false).frame(egui::Frame::new().fill(Color32::from_rgb(17,27,38)).stroke(egui::Stroke::new(1.0_f32,BORDER)).inner_margin(12)).show(ctx,|ui|{
             ui.add_space(8.0);ui.horizontal(|ui|{
                 let(r,_)=ui.allocate_exact_size(Vec2::splat(30.0),Sense::hover());
@@ -739,7 +781,7 @@ impl eframe::App for App{
                 for n in 0..3{let y=r.top()+7.0+n as f32*7.0;ui.painter().line_segment([egui::pos2(r.left()+6.0,y),egui::pos2(r.right()-6.0,y)],egui::Stroke::new(3.0_f32,ACCENT));}
                 ui.label(RichText::new("DiskForge").size(22.0).strong().color(TEXT));
             });ui.add_space(20.0);
-            for(tab,label)in[(Tab::Overview,"Overview"),(Tab::Disks,"Disks & partitions"),(Tab::Space,"Space analyser"),(Tab::Search,"File search"),(Tab::History,"Storage history"),(Tab::Health,"Drive health"),(Tab::Allocation,"Allocation map"),(Tab::Planner,"Resize planner"),(Tab::Bench,"Benchmarks"),(Tab::Settings,"Settings")]{
+            for(tab,label)in[(Tab::Overview,"Overview"),(Tab::Disks,"Disks & partitions"),(Tab::Space,"Space analyser"),(Tab::Search,"File search"),(Tab::History,"Storage history"),(Tab::Health,"Drive health"),(Tab::Allocation,"Allocation map"),(Tab::Planner,"Partition operations"),(Tab::Bench,"Benchmarks"),(Tab::Settings,"Settings")]{
                 let(r,response)=ui.allocate_exact_size(Vec2::new(ui.available_width(),35.0),Sense::click());
                 let selected=self.tab==tab;
                 if selected||response.hovered(){ui.painter().rect_filled(r,5.0,if selected{Color32::from_rgb(33,70,77)}else{Color32::from_rgb(31,46,58)});}
@@ -747,7 +789,7 @@ impl eframe::App for App{
                 ui.painter().text(egui::pos2(r.left()+12.0,r.center().y),egui::Align2::LEFT_CENTER,label,egui::FontId::proportional(14.0),if selected{Color32::WHITE}else{TEXT});
                 if response.clicked(){self.tab=tab;}
             }
-            ui.separator();ui.label(RichText::new("READ-ONLY").small().color(ACCENT));ui.label(RichText::new(concat!("v",env!("CARGO_PKG_VERSION"))).small().color(MUTED));
+            ui.separator();ui.label(RichText::new("PROTECTED OPERATIONS").small().color(ACCENT));ui.label(RichText::new(concat!("v",env!("CARGO_PKG_VERSION"))).small().color(MUTED));
         });
         egui::CentralPanel::default().frame(egui::Frame::new().fill(BG).inner_margin(18)).show(ctx,|ui|match self.tab{
             Tab::Overview|Tab::Disks=>self.disks(ui,ctx),Tab::Space=>self.space(ui,ctx),Tab::Search=>self.search_ui(ui,ctx),
@@ -760,4 +802,3 @@ fn main()->eframe::Result<()>{
     let options=eframe::NativeOptions{viewport:egui::ViewportBuilder::default().with_inner_size([1100.0,740.0]).with_min_inner_size([760.0,480.0]),..Default::default()};
     eframe::run_native("DiskForge",options,Box::new(|cc|Ok(Box::new(App::new(cc)))))
 }
-

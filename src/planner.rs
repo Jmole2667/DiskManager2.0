@@ -35,9 +35,12 @@ if(-not $protected){{
   try {{
     $v=Get-Volume -Partition $p;
     if($v.FileSystem -ne 'NTFS' -or $v.HealthStatus -ne 'Healthy'){{throw 'Only healthy NTFS data volumes are planned'}}
-    # Get-BitLockerVolume absent or uncertain means do not plan a write.
-    $bl=Get-BitLockerVolume -MountPoint ($v.DriveLetter + ':');
-    if($bl.VolumeStatus -ne 'FullyDecrypted'){{throw 'Encrypted or unknown BitLocker state'}}
+    # Standard-user preview may be unable to read encryption state.
+    # The independently elevated operation always requires verified FullyDecrypted.
+    $bl=$null;
+    try {{ $bl=Get-BitLockerVolume -MountPoint ($v.DriveLetter + ':'); }} catch {{ $reason='BitLocker status unavailable until elevated verification'; }}
+    if($bl -and $bl.VolumeStatus -ne 'FullyDecrypted'){{throw 'Encrypted or unknown BitLocker state'}}
+    if(-not $bl){{$reason='BitLocker status unavailable until elevated verification'}}
     $limits=Get-PartitionSupportedSize -DiskNumber {disk} -PartitionNumber {partition};
     $min=[uint64]$limits.SizeMin; $max=[uint64]$limits.SizeMax;
   }} catch {{ $protected=$true; $reason=$_.Exception.Message; }}
