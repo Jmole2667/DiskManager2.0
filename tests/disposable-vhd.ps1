@@ -58,17 +58,27 @@ try {
     if ($limits.SizeMax -le $current.Size) { throw 'Test extension is unsupported' }
     $newSize = 384MB
     if ($newSize -gt $limits.SizeMax) { throw 'Unexpected fixture capacity' }
-    Resize-Partition -InputObject $current -Size $newSize -ErrorAction Stop
+    & target/release/df-admin.exe --ci-vhd $path $d.Number $current.PartitionNumber resize $newSize
+    if ($LASTEXITCODE -ne 0) { throw "Helper extend failed" }
     $current = Get-Partition -DiskNumber $d.Number -PartitionNumber $p.PartitionNumber
     if ($current.Size -ne $newSize -or (Get-Item -LiteralPath $file).Length -ne 65536) { throw 'Extension verification failed' }
     $limits = Get-PartitionSupportedSize -InputObject $current
     if ($p.Size -lt $limits.SizeMin) { throw 'Fixture shrink unsupported' }
     $d = Get-FixtureDisk
     if ($d.UniqueId -ne $identity -or $current.DiskNumber -ne $d.Number) { throw 'Fixture identity changed' }
-    Resize-Partition -InputObject $current -Size $p.Size -ErrorAction Stop
+    & target/release/df-admin.exe --ci-vhd $path $d.Number $current.PartitionNumber resize $p.Size
+    if ($LASTEXITCODE -ne 0) { throw "Helper shrink failed" }
     $current = Get-Partition -DiskNumber $d.Number -PartitionNumber $p.PartitionNumber
     if ($current.Size -ne $p.Size -or (Get-Item -LiteralPath $file).Length -ne 65536) { throw 'Shrink verification failed' }
-    Write-Host 'VHD fixture: provider extend/shrink preserved fixture file.'
+    & target/release/df-admin.exe --ci-vhd $path $d.Number $current.PartitionNumber label "DFRename"
+    if ($LASTEXITCODE -ne 0 -or (Get-Volume -Partition $current).FileSystemLabel -ne 'DFRename') { throw 'Helper label failed' }
+    $letter = @('Z','Y','X','W','V','U' | Where-Object { -not (Get-PSDrive -Name $_ -ErrorAction SilentlyContinue) -and -not (Get-Volume -DriveLetter $_ -ErrorAction SilentlyContinue) })[0]
+    if (-not $letter) { throw 'No free fixture letter' }
+    & target/release/df-admin.exe --ci-vhd $path $d.Number $current.PartitionNumber letter $letter
+    if ($LASTEXITCODE -ne 0) { throw 'Helper letter failed' }
+    $after=Get-Partition -DiskNumber $d.Number -PartitionNumber $current.PartitionNumber
+    if ($after.Guid -ne $p.Guid -or $after.DriveLetter -ne $letter -or (Get-Item -LiteralPath "$($letter):\test.bin").Length -ne 65536) { throw 'Letter verification failed' }
+    Write-Host 'VHD fixture: actual helper resized, renamed and changed drive letter; fixture file preserved.' 
 } finally {
     if (Test-Path -LiteralPath $path) {
         try { Dismount-DiskImage -ImagePath $path -ErrorAction Stop | Out-Null } catch { Write-Warning $_ }

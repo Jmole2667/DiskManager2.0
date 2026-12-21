@@ -43,11 +43,16 @@ impl Index {
         self.items.get(id).map(|n|n.first..n.end).unwrap_or(0..0)
     }
     pub fn search(&self,term:&str,minimum:u64,max:usize)->Vec<usize>{
+        self.search_filtered(term,"",minimum,max)
+    }
+    pub fn search_filtered(&self,term:&str,extension:&str,minimum:u64,max:usize)->Vec<usize>{
         let term=term.to_lowercase();
+        let extensions:Vec<_>=extension.split([',',';',' ']).map(|x|x.trim().trim_start_matches('.').to_lowercase()).filter(|x|!x.is_empty()).collect();
         // Parallel filter, then bounded partial sort for largest matches.
         let mut found:Vec<_>=self.items.par_iter().enumerate().filter_map(|(i,n)|{
             (!n.directory && n.logical>=minimum &&
-                (term.is_empty()||n.name.to_string_lossy().to_lowercase().contains(&term))).then_some(i)
+                (term.is_empty()||n.name.to_string_lossy().to_lowercase().contains(&term))&&
+                (extensions.is_empty()||Path::new(&n.name).extension().is_some_and(|e|extensions.contains(&e.to_string_lossy().to_lowercase())))).then_some(i)
         }).collect();
         let order=|a:&usize,b:&usize|self.items[*b].logical.cmp(&self.items[*a].logical).then(a.cmp(b));
         if found.len()>max && max>0 {found.select_nth_unstable_by(max,order);found.truncate(max);}
@@ -178,7 +183,7 @@ mod tests {
         assert!(i.error.is_none(),"{:?}",i.error);
         assert_eq!(i.items[0].logical,10);assert_eq!(i.items[0].files,2);
         assert_eq!(i.items[0].folders,2);assert_eq!(i.items[0].unknown_alloc,2);
-        let hit=i.search(".bin",0,10);assert_eq!(hit.len(),1);assert!(i.path(hit[0]).ends_with("one/two/test.bin"));
+        let hit=i.search(".bin",0,10);assert_eq!(hit.len(),1);assert!(i.path(hit[0]).ends_with("one/two/test.bin"));assert_eq!(i.search_filtered("", ".BIN,txt",0,10).len(),2);assert_eq!(i.search_filtered("","pdf",0,10).len(),0);
     }
     #[cfg(windows)]
     #[test] fn native_batch_hardlink(){

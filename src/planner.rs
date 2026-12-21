@@ -1,6 +1,6 @@
-use serde::Deserialize;
+use serde::{Deserialize,Serialize};
 use std::io;
-#[derive(Debug,Clone,Default,Deserialize)]
+#[derive(Debug,Clone,Default,Deserialize,Serialize)]
 #[serde(rename_all="camelCase")]
 pub struct Target{
     pub disk_number:u32,pub partition_number:u32,pub model:String,pub disk_id:String,pub partition_id:String,

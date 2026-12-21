@@ -11,7 +11,7 @@ through their original automatic updater. The per-user install location and
 application ID are retained; no second installation is needed. Builds are
 currently unsigned, so verify the GitHub release and its SHA-256 before installing.
 
-## Current source features (0.5)
+## Current source features (0.6)
 
 - Native Windows disk/volume discovery and proportional partition display.
 - Read-only native batched directory enumeration (FILE_ID_EXTD_DIR_INFO),
@@ -42,6 +42,14 @@ currently unsigned, so verify the GitHub release and its SHA-256 before installi
 - Windows Storage provider resize preview, with protected/ambiguous targets
   blocked. No actual partition operation can be executed.
 - Separate CI-only disposable VHD validation of provider operations.
+
+- Filename extension filters and explicit non-overwriting CSV report export.
+- Opt-in running-app USN checkpoint monitor for supported volumes; marks
+  the snapshot stale when changes occur. No persistent background service.
+- Larger automated equal-scope performance fixture and peak working set
+  reporting from the Windows CLI.
+- An experimental, independently elevated typed-operation helper is built
+  for isolated VHDX/VHD testing, but not distributed in the installer yet.
 
 ## Important limitations
 

@@ -43,8 +43,10 @@ fn main(){
         let i=build(&PathBuf::from(&args[1]),engine,p,Arc::new(AtomicBool::new(false)));
         if let Some(ref error)=i.error{eprintln!("{error}");std::process::exit(1);}
         let n=&i.items[0];
-        println!("operation,elapsed_ms,files,logical_bytes,known_allocated_bytes,unknown_allocation,hardlinks,errors,skipped,native_dirs,fallback_dirs");
-        println!("index,{},{},{},{},{},{},{},{},{},{}",i.elapsed_ms,n.files,n.logical,n.allocated,n.unknown_alloc,n.links,i.denied,i.skipped,i.native_dirs,i.fallback_dirs);
+        #[cfg(windows)] let peak=moledisk::native::peak_working_set().unwrap_or(0);
+        #[cfg(not(windows))] let peak=0u64;
+        println!("operation,elapsed_ms,files,logical_bytes,known_allocated_bytes,unknown_allocation,hardlinks,errors,skipped,native_dirs,fallback_dirs,peak_working_set_bytes");
+        println!("index,{},{},{},{},{},{},{},{},{},{},{}",i.elapsed_ms,n.files,n.logical,n.allocated,n.unknown_alloc,n.links,i.denied,i.skipped,i.native_dirs,i.fallback_dirs,peak);
     }else if args.first().and_then(|a|a.to_str())==Some("scan")&&args.len()==2{
         let p=Arc::new(Progress::default());
         let r=scan(&PathBuf::from(&args[1]),p.clone(),Arc::new(AtomicBool::new(false)));

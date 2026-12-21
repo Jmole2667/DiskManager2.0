@@ -1,13 +1,12 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
-use moledisk::{model,scan,index,history,duplicates,health,cache,readbench,allocation,planner};
+use moledisk::{model,scan,index,history,duplicates,health,cache,readbench,allocation,planner,export};
 #[cfg(windows)] mod updater;
-#[cfg(windows)] use std::time::Instant;
 #[cfg(windows)] use moledisk::native;
 use eframe::egui::{self,Color32,RichText,Sense,Vec2};
 use model::{gib,Disk,Snapshot,Volume};
 use index::{Index,Engine};
 use scan::Progress;
-use std::{path::PathBuf,sync::{Arc,mpsc::{self,Receiver},atomic::{AtomicBool,Ordering}},time::Duration};
+use std::{path::PathBuf,sync::{Arc,mpsc::{self,Receiver},atomic::{AtomicBool,Ordering}},time::{Duration,Instant}};
 
 const BG:Color32=Color32::from_rgb(17,22,31);
 const PANEL:Color32=Color32::from_rgb(25,33,45);
@@ -22,11 +21,11 @@ struct App {
     tab:Tab,snapshot:Option<Snapshot>,inventory_rx:Option<Receiver<Snapshot>>,
     scan_path:String,scan_rx:Option<Receiver<Index>>,scan_result:Option<Arc<Index>>,
     progress:Arc<Progress>,cancel:Arc<AtomicBool>,engine:Engine,folder:usize,child_sort:Vec<usize>,
-    search_term:String,min_mb:String,search_rx:Option<Receiver<Vec<usize>>>,hits:Vec<usize>,
+    search_term:String,extension:String,min_mb:String,export_path:String,export_status:String,export_rx:Option<Receiver<Result<(),String>>>,search_rx:Option<Receiver<Vec<usize>>>,hits:Vec<usize>,
     dup_rx:Option<Receiver<duplicates::Report>>,dup_result:Option<duplicates::Report>,dup_cancel:Arc<AtomicBool>,
     health_rx:Option<Receiver<Vec<health::Health>>>,health_result:Vec<health::Health>,
     cache_path:Option<PathBuf>,cache_rx:Option<Receiver<Result<(Index,cache::Replay),String>>>,
-    cache_save_rx:Option<Receiver<Result<(),String>>>,cache_status:String,cache_enabled:bool,cached:bool,
+    cache_save_rx:Option<Receiver<Result<(),String>>>,cache_status:String,cache_enabled:bool,cached:bool,watch_rx:Option<Receiver<Result<bool,String>>>,watch_next:Instant,watch_enabled:bool,
     map_drive:String,map_rx:Option<Receiver<Result<(String,allocation::Map),String>>>,map_result:Option<Result<(String,allocation::Map),String>>,map_cancel:Arc<AtomicBool>,
     plan_disk:String,plan_part:String,plan_size:String,plan_rx:Option<Receiver<Result<planner::Target,String>>>,plan_target:Option<Result<planner::Target,String>>,
     read_rx:Option<Receiver<Result<readbench::ResultSet,String>>>,read_result:Option<Result<readbench::ResultSet,String>>,
@@ -133,7 +132,7 @@ impl App{
         let cache_enabled=cache_path.as_ref().and_then(|p|p.parent()).is_some_and(|p|p.join("index.enabled").exists());
         let mut a=Self{tab:Tab::Overview,snapshot:None,inventory_rx:None,scan_path:String::new(),scan_rx:None,scan_result:None,
             progress:Arc::new(Progress::default()),cancel:Arc::new(AtomicBool::new(false)),engine:Engine::Auto,folder:0,child_sort:vec![],
-            search_term:String::new(),min_mb:"0".into(),search_rx:None,hits:vec![],dup_rx:None,dup_result:None,dup_cancel:Arc::new(AtomicBool::new(false)),health_rx:None,health_result:vec![],cache_path,cache_rx:None,cache_save_rx:None,cache_status:String::new(),cache_enabled,cached:false,read_rx:None,read_result:None,history,history_path,history_status,save_history,
+            search_term:String::new(),extension:String::new(),export_path:String::new(),export_status:String::new(),export_rx:None,min_mb:"0".into(),search_rx:None,hits:vec![],dup_rx:None,dup_result:None,dup_cancel:Arc::new(AtomicBool::new(false)),health_rx:None,health_result:vec![],cache_path,cache_rx:None,cache_save_rx:None,cache_status:String::new(),cache_enabled,cached:false,watch_rx:None,watch_next:Instant::now()+Duration::from_secs(30),watch_enabled:false,read_rx:None,read_result:None,history,history_path,history_status,save_history,
             map_drive:"C:".into(),map_rx:None,map_result:None,map_cancel:Arc::new(AtomicBool::new(false)),
             plan_disk:"0".into(),plan_part:"1".into(),plan_size:String::new(),plan_rx:None,plan_target:None,
             bench_path:String::new(),bench_rx:None,bench_results:vec![],bench_cancel:Arc::new(AtomicBool::new(false)),
@@ -151,7 +150,7 @@ impl App{
     }
     fn start_scan(&mut self,ctx:egui::Context){
         if self.scan_rx.is_some()||self.bench_rx.is_some()||self.dup_rx.is_some()||self.cache_rx.is_some()||self.read_rx.is_some()||self.scan_path.trim().is_empty(){return;}
-        self.scan_result=None;self.cached=false;self.dup_result=None;self.hits.clear();self.search_rx=None;self.folder=0;self.child_sort.clear();
+        self.watch_rx=None;self.scan_result=None;self.cached=false;self.dup_result=None;self.hits.clear();self.search_rx=None;self.folder=0;self.child_sort.clear();
         self.progress=Arc::new(Progress::default());self.cancel=Arc::new(AtomicBool::new(false));
         let p=self.progress.clone();let cancel=self.cancel.clone();let path=PathBuf::from(self.scan_path.trim());
         let engine=self.engine;let(tx,rx)=mpsc::channel();self.scan_rx=Some(rx);
@@ -167,9 +166,16 @@ impl App{
     fn search(&mut self,ctx:egui::Context){
         let Some(i)=self.scan_result.clone()else{return;};
         if self.search_rx.is_some(){return;}
-        let query=self.search_term.clone();let min=self.min_mb.parse::<u64>().unwrap_or(0).saturating_mul(1024*1024);
+        let query=self.search_term.clone();let ext=self.extension.clone();let min=self.min_mb.parse::<u64>().unwrap_or(0).saturating_mul(1024*1024);
         let(tx,rx)=mpsc::channel();self.search_rx=Some(rx);self.hits.clear();
-        std::thread::spawn(move||{let found=i.search(&query,min,100_000);let _=tx.send(found);ctx.request_repaint();});
+        std::thread::spawn(move||{let found=i.search_filtered(&query,&ext,min,100_000);let _=tx.send(found);ctx.request_repaint();});
+    }
+    fn export_search(&mut self,ctx:egui::Context){
+        if self.export_rx.is_some()||self.search_rx.is_some()||self.hits.is_empty(){return;}
+        let Some(i)=self.scan_result.clone()else{return;};
+        let path=PathBuf::from(self.export_path.trim());let rows=self.hits.clone();let stale=self.cached;
+        let(tx,rx)=mpsc::channel();self.export_rx=Some(rx);self.export_status="Writing local CSV…".into();
+        std::thread::spawn(move||{let _=tx.send(export::save(&i,&rows,&path,stale).map_err(|e|e.to_string()));ctx.request_repaint();});
     }
     fn verify_duplicates(&mut self,ctx:egui::Context){
         let Some(i)=self.scan_result.clone()else{return;};
@@ -199,13 +205,28 @@ impl App{
     fn load_cache(&mut self,ctx:egui::Context){
         if self.cache_rx.is_some()||self.scan_rx.is_some()||self.dup_rx.is_some()||self.cache_save_rx.is_some()||self.bench_rx.is_some()||self.read_rx.is_some(){return;}
         let Some(path)=self.cache_path.clone()else{return;};if !path.exists(){self.cache_status="No saved index".into();return;}
-        let(tx,rx)=mpsc::channel();self.cache_rx=Some(rx);self.cache_status="Loading and validating saved index…".into();
+        self.watch_rx=None;let(tx,rx)=mpsc::channel();self.cache_rx=Some(rx);self.cache_status="Loading and validating saved index…".into();
         std::thread::spawn(move||{
             let r=(||{let mut i=cache::load(&path).map_err(|e|e.to_string())?;
                 let replay=cache::replay(&mut i,&AtomicBool::new(false)).map_err(|e|e.to_string())?;
                 Ok((i,replay))})();
             let _=tx.send(r);ctx.request_repaint();
         });
+    }
+    fn watch_index(&mut self,ctx:&egui::Context){
+        if !self.watch_enabled||self.cached||self.watch_rx.is_some()||self.scan_rx.is_some()||self.cache_rx.is_some(){return;}
+        if Instant::now()<self.watch_next{ctx.request_repaint_after(self.watch_next.saturating_duration_since(Instant::now()));return;}
+        self.watch_next=Instant::now()+Duration::from_secs(30);
+        #[cfg(windows)] {
+            let Some(i)=&self.scan_result else{return;};
+            let (Some(old),Some(volume))=(i.journal,i.volume_id.clone())else{return;};
+            let root=i.root.clone();let(tx,rx)=mpsc::channel();self.watch_rx=Some(rx);let ctx=ctx.clone();
+            std::thread::spawn(move||{
+                let r=native::root_journal(&root).map(|(v,c)|v!=volume||!old.can_resume(c)||c.next!=old.next).map_err(|e|e.to_string());
+                let _=tx.send(r);ctx.request_repaint();
+            });
+        }
+        ctx.request_repaint_after(Duration::from_secs(30));
     }
     fn read_benchmark(&mut self,ctx:egui::Context){
         if self.read_rx.is_some()||self.bench_rx.is_some()||self.scan_rx.is_some()||self.dup_rx.is_some()||self.cache_rx.is_some(){return;}
@@ -303,6 +324,7 @@ Partition ID: {}",t.disk_id,t.partition_id)).small().color(MUTED));
         }}
     }
     fn poll(&mut self,ctx:&egui::Context){
+        if let Some(rx)=&self.export_rx{match rx.try_recv(){Ok(r)=>{self.export_status=match r{Ok(())=>"CSV saved (existing files never replaced)".into(),Err(e)=>format!("CSV export failed: {e}")};self.export_rx=None;},Err(mpsc::TryRecvError::Disconnected)=>{self.export_rx=None;},Err(mpsc::TryRecvError::Empty)=>{}}}
         if let Some(rx)=&self.map_rx{match rx.try_recv(){Ok(r)=>{self.map_result=Some(r);self.map_rx=None;},Err(mpsc::TryRecvError::Disconnected)=>{self.map_rx=None;},Err(mpsc::TryRecvError::Empty)=>{}}}
         if let Some(rx)=&self.plan_rx{match rx.try_recv(){Ok(r)=>{self.plan_target=Some(r);self.plan_rx=None;},Err(mpsc::TryRecvError::Disconnected)=>{self.plan_rx=None;},Err(mpsc::TryRecvError::Empty)=>{}}}
         if let Some(rx)=&self.inventory_rx{match rx.try_recv(){
@@ -324,6 +346,11 @@ Partition ID: {}",t.disk_id,t.partition_id)).small().color(MUTED));
         }}
         if let Some(rx)=&self.search_rx{match rx.try_recv(){
             Ok(v)=>{self.hits=v;self.search_rx=None;},Err(mpsc::TryRecvError::Disconnected)=>{self.search_rx=None;},Err(mpsc::TryRecvError::Empty)=>{}
+        }}
+        if let Some(rx)=&self.watch_rx{match rx.try_recv(){
+            Ok(Ok(false))=>{self.watch_rx=None;},Ok(Ok(true))|Ok(Err(_))=>{
+                self.watch_rx=None;self.cached=true;self.cache_status="Volume changed or journal unavailable; rescan or reconcile saved index".into();
+            },Err(mpsc::TryRecvError::Disconnected)=>{self.watch_rx=None;},Err(mpsc::TryRecvError::Empty)=>{}
         }}
         if let Some(rx)=&self.cache_rx{match rx.try_recv(){
             Ok(Ok((i,replay)))=>{
@@ -437,6 +464,7 @@ Partition ID: {}",t.disk_id,t.partition_id)).small().color(MUTED));
         ui.heading("File search");if self.cached{ui.colored_label(Color32::LIGHT_YELLOW,"Saved snapshot — rescan before verifying duplicates.");}ui.label("Search filenames in your most recent index, or verify equal-size files with SHA-256.");
         ui.horizontal(|ui|{
             ui.add(egui::TextEdit::singleline(&mut self.search_term).hint_text("Name contains…").desired_width(260.0));
+            ui.label("Extension");ui.add(egui::TextEdit::singleline(&mut self.extension).hint_text("zip, mp4").desired_width(90.0));
             ui.label("Min MiB");ui.add(egui::TextEdit::singleline(&mut self.min_mb).desired_width(64.0));
             if ui.add_enabled(self.search_rx.is_none()&&self.scan_result.is_some(),egui::Button::new("Search / largest")).clicked(){self.search(ctx.clone());}
         });
@@ -446,7 +474,7 @@ Partition ID: {}",t.disk_id,t.partition_id)).small().color(MUTED));
             if self.dup_result.is_some() && ui.button("Clear duplicates").clicked(){self.dup_result=None;}
         });
         if self.search_rx.is_some(){ui.spinner();}
-        let Some(i)=&self.scan_result else{ui.label("Scan a drive or folder first.");return;};
+        let Some(i)=self.scan_result.clone() else{ui.label("Scan a drive or folder first.");return;};
         if let Some(report)=&self.dup_result{
             ui.label(format!("{} SHA-256 matched groups · {} files checked · {} skipped{}",report.groups.len(),report.checked,report.skipped,if report.cancelled{" (cancelled)"}else{""}));
             ui.label(RichText::new("No deletion is performed. Unknown file identities may include hardlinks. Results describe files at scan time.").color(MUTED));
@@ -457,6 +485,9 @@ Partition ID: {}",t.disk_id,t.partition_id)).small().color(MUTED));
             return;
         }
         ui.label(format!("{} results (up to 100,000 largest matches)",self.hits.len()));
+        ui.horizontal(|ui|{ui.add(egui::TextEdit::singleline(&mut self.export_path).hint_text("Full destination .csv path").desired_width(300.0));
+            if ui.add_enabled(!self.hits.is_empty()&&self.export_rx.is_none()&&self.search_rx.is_none(),egui::Button::new("Export results")).clicked(){self.export_search(ctx.clone());}});
+        if !self.export_status.is_empty(){ui.label(RichText::new(&self.export_status).color(MUTED));}
         egui::ScrollArea::vertical().show_rows(ui,46.0,self.hits.len(),|ui,range|{
             for k in range{
                 let id=self.hits[k];let n=&i.items[id];
@@ -480,7 +511,7 @@ Partition ID: {}",t.disk_id,t.partition_id)).small().color(MUTED));
         ui.painter().rect_filled(rect,4.0,PANEL);
         let max=series.iter().map(|s|s.logical).max().unwrap_or(1).max(1);
         let points:Vec<_>=series.iter().enumerate().map(|(k,s)|egui::pos2(rect.left()+10.0+(rect.width()-20.0)*k as f32/(series.len().saturating_sub(1).max(1) as f32),rect.bottom()-10.0-(rect.height()-20.0)*s.logical as f32/max as f32)).collect();
-        if points.len()>1{ui.painter().add(egui::Shape::line(points,egui::Stroke::new(2.0,ACCENT)));}else if let Some(pt)=points.first(){ui.painter().circle_filled(*pt,4.0,ACCENT);}
+        if points.len()>1{ui.painter().add(egui::Shape::line(points,egui::Stroke::new(2.0_f32,ACCENT)));}else if let Some(pt)=points.first(){ui.painter().circle_filled(*pt,4.0,ACCENT);}
         if series.len()>1{
             let prev=series[series.len()-2];let change=last.logical as i128-prev.logical as i128;
             ui.label(format!("Since previous scan: {}{}",if change<0{"−"}else{"+"},gib(change.unsigned_abs().min(u64::MAX as u128) as u64)));
@@ -576,11 +607,13 @@ Partition ID: {}",t.disk_id,t.partition_id)).small().color(MUTED));
                 if ui.add_enabled(self.cache_rx.is_none()&&self.scan_rx.is_none()&&self.dup_rx.is_none(),egui::Button::new("Restore / reconcile")).clicked(){self.load_cache(ctx.clone());}
                 if ui.add_enabled(self.cache_save_rx.is_none()&&self.cache_rx.is_none(),egui::Button::new("Clear index cache")).clicked(){if let Some(p)=&self.cache_path{match std::fs::remove_file(p){Ok(())=>self.cache_status="Index cleared".into(),Err(e) if e.kind()==std::io::ErrorKind::NotFound=>self.cache_status="No saved index".into(),Err(e)=>self.cache_status=e.to_string()}}}
             });
+            ui.checkbox(&mut self.watch_enabled,"Monitor supported volume journal while open (every 30 seconds)");
+            ui.label(RichText::new("The monitor marks changes stale without automatically rescanning. Whole-volume journal access only; the cache itself may generate journal changes.").small().color(MUTED));
             ui.label(&self.cache_status);
         });
         card(ui,|ui|{
             ui.heading("Updates");ui.label(concat!("DiskForge ",env!("CARGO_PKG_VERSION")));
-            #[cfg(windows)] self.updates.ui(ui,ctx,self.scan_rx.is_none()&&self.bench_rx.is_none()&&self.dup_rx.is_none()&&self.health_rx.is_none()&&self.cache_rx.is_none()&&self.cache_save_rx.is_none()&&self.read_rx.is_none()&&self.map_rx.is_none()&&self.plan_rx.is_none());
+            #[cfg(windows)] self.updates.ui(ui,ctx,self.scan_rx.is_none()&&self.bench_rx.is_none()&&self.dup_rx.is_none()&&self.health_rx.is_none()&&self.cache_rx.is_none()&&self.cache_save_rx.is_none()&&self.read_rx.is_none()&&self.map_rx.is_none()&&self.plan_rx.is_none()&&self.export_rx.is_none()&&self.watch_rx.is_none());
             ui.hyperlink_to("GitHub repository","https://github.com/Jmole2667/DiskManager2.0");
             ui.label(RichText::new("Read-only build. No partition writes, file deletion, or telemetry.").color(MUTED));
         });
@@ -646,9 +679,9 @@ fn treemap(ui:&mut egui::Ui,idx:&Index,children:&[usize])->Option<usize>{
 }
 impl eframe::App for App{
     fn update(&mut self,ctx:&egui::Context,_frame:&mut eframe::Frame){
-        self.poll(ctx);
-        #[cfg(windows)] self.updates.tick(ctx,self.inventory_rx.is_none()&&self.scan_rx.is_none()&&(self.scan_result.is_none()||self.cached||(self.cache_enabled&&self.cache_status=="Local index saved"))&&self.bench_rx.is_none()&&self.dup_rx.is_none()&&self.health_rx.is_none()&&self.cache_rx.is_none()&&self.cache_save_rx.is_none()&&self.read_rx.is_none()&&self.map_rx.is_none()&&self.plan_rx.is_none());
-        if self.inventory_rx.is_some()||self.scan_rx.is_some()||self.search_rx.is_some()||self.bench_rx.is_some()||self.dup_rx.is_some()||self.health_rx.is_some()||self.cache_rx.is_some()||self.cache_save_rx.is_some()||self.read_rx.is_some()||self.map_rx.is_some()||self.plan_rx.is_some(){ctx.request_repaint_after(Duration::from_millis(150));}
+        self.poll(ctx);self.watch_index(ctx);
+        #[cfg(windows)] self.updates.tick(ctx,self.inventory_rx.is_none()&&self.scan_rx.is_none()&&(self.scan_result.is_none()||self.cached||(self.cache_enabled&&self.cache_status=="Local index saved"))&&self.bench_rx.is_none()&&self.dup_rx.is_none()&&self.health_rx.is_none()&&self.cache_rx.is_none()&&self.cache_save_rx.is_none()&&self.read_rx.is_none()&&self.map_rx.is_none()&&self.plan_rx.is_none()&&self.export_rx.is_none()&&self.watch_rx.is_none());
+        if self.inventory_rx.is_some()||self.scan_rx.is_some()||self.search_rx.is_some()||self.bench_rx.is_some()||self.dup_rx.is_some()||self.health_rx.is_some()||self.cache_rx.is_some()||self.cache_save_rx.is_some()||self.read_rx.is_some()||self.map_rx.is_some()||self.plan_rx.is_some()||self.export_rx.is_some()||self.watch_rx.is_some(){ctx.request_repaint_after(Duration::from_millis(150));}
         egui::SidePanel::left("navigation").exact_width(183.0).resizable(false).frame(egui::Frame::new().fill(PANEL).inner_margin(12)).show(ctx,|ui|{
             ui.add_space(8.0);ui.label(RichText::new("DiskForge").size(24.0).strong().color(ACCENT));ui.add_space(16.0);
             for(tab,label)in[(Tab::Overview,"Overview"),(Tab::Disks,"Disks & partitions"),(Tab::Space,"Space analyser"),(Tab::Search,"File search"),(Tab::History,"Storage history"),(Tab::Health,"Drive health"),(Tab::Allocation,"Allocation map"),(Tab::Planner,"Resize planner"),(Tab::Bench,"Benchmarks"),(Tab::Settings,"Settings")]{

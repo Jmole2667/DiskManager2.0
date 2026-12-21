@@ -355,3 +355,18 @@ pub fn allocation_map(letter:&str,cancel:&std::sync::atomic::AtomicBool)->io::Re
         if ok!=0||cursor%8!=0{return Err(io::Error::other("Unexpected incomplete bitmap"));}
     }
 }
+
+#[repr(C)]
+struct MemoryCounters{
+    cb:u32,page_fault_count:u32,peak_working_set_size:usize,working_set_size:usize,
+    quota_peak_paged_pool_usage:usize,quota_paged_pool_usage:usize,
+    quota_peak_non_paged_pool_usage:usize,quota_non_paged_pool_usage:usize,
+    pagefile_usage:usize,peak_pagefile_usage:usize,
+}
+#[link(name="kernel32")]
+extern "system" {fn GetCurrentProcess()->Handle;fn K32GetProcessMemoryInfo(process:Handle,counters:*mut MemoryCounters,size:u32)->i32;}
+pub fn peak_working_set()->Option<u64>{
+    let mut mem:MemoryCounters=unsafe{std::mem::zeroed()};mem.cb=std::mem::size_of::<MemoryCounters>()as u32;
+    let size=mem.cb;let ok=unsafe{K32GetProcessMemoryInfo(GetCurrentProcess(),&mut mem,size)};
+    (ok!=0).then_some(mem.peak_working_set_size as u64)
+}

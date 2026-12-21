@@ -1,0 +1,35 @@
+name: Scanner performance fixture
+on:
+  workflow_dispatch:
+    inputs:
+      files:
+        description: 'Number of synthetic files'
+        default: '100000'
+        required: true
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/perf.yml'
+      - 'tests/performance.ps1'
+permissions:
+  contents: read
+jobs:
+  performance:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup default stable-x86_64-pc-windows-msvc
+      - run: cargo build --release --bin md-bench
+      - name: Equal-scope metadata throughput
+        shell: pwsh
+        env:
+          FILES: ${{ inputs.files || '100000' }}
+        run: ./tests/performance.ps1 -Files ([int]$env:FILES)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: diskforge-performance
+          path: performance.csv
+          if-no-files-found: error

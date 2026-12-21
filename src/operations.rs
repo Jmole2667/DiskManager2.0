@@ -1,0 +1,120 @@
+// Typed requests only. The elevated helper re-queries Windows storage state
+// after confirmation and fails closed when identity or capability changes.
+use crate::planner::{self,Target};
+use serde::{Serialize,Deserialize};
+use std::io;
+#[derive(Debug,Clone,Serialize,Deserialize)]
+#[serde(tag="kind",content="value",rename_all="snake_case")]
+pub enum Operation{Resize(u64),Label(String),Letter(char)}
+#[derive(Debug,Clone,Serialize,Deserialize)]
+pub struct Request{pub target:Target,pub operation:Operation}
+impl Request{
+    pub fn validate(&self)->io::Result<()>{
+        let t=&self.target;
+        if t.blocked||t.disk_id.trim().is_empty()||t.partition_id.trim().is_empty()||t.disk_id.len()>1024||t.partition_id.len()>256||t.size==0||t.offset.checked_add(t.size).is_none_or(|v|v>t.disk_size){
+            return Err(io::Error::other("Invalid or protected partition identity"));
+        }
+        match &self.operation{
+            Operation::Resize(size)=>{planner::resize(t,*size)?;},
+            Operation::Label(label)=>{
+                if label.encode_utf16().count()>32||label.is_empty()||label.chars().any(|c|c.is_control()||"\\/:*?\"<>|".contains(c)){return Err(io::Error::other("Volume label must be 1–32 UTF-16 units without invalid characters"));}
+            },
+            Operation::Letter(c)=>{
+                if !('D'..='Z').contains(c){return Err(io::Error::other("Choose an uppercase drive letter D–Z"));}
+            },
+        }
+        Ok(())
+    }
+    pub fn encode(&self)->io::Result<String>{
+        self.validate()?;let data=serde_json::to_vec(self).map_err(io::Error::other)?;
+        Ok(data.iter().map(|b|format!("{b:02x}")).collect())
+    }
+    pub fn decode(s:&str)->io::Result<Self>{
+        if s.len()>16384||s.len()%2!=0||!s.bytes().all(|b|b.is_ascii_hexdigit()){return Err(io::Error::other("Invalid request encoding"));}
+        let b=(0..s.len()).step_by(2).map(|n|u8::from_str_radix(&s[n..n+2],16)).collect::<Result<Vec<_>,_>>().map_err(io::Error::other)?;
+        let r:Self=serde_json::from_slice(&b).map_err(io::Error::other)?;r.validate()?;Ok(r)
+    }
+    pub fn confirmation(&self)->String{
+        let change=match &self.operation{
+            Operation::Resize(n)=>format!("Resize from {} to {} ({} → {} bytes)",crate::model::gib(self.target.size),crate::model::gib(*n),self.target.size,n),
+            Operation::Label(s)=>format!("Change volume label to {s:?}"),
+            Operation::Letter(c)=>format!("Change drive letter to {c}: (existing shortcuts and applications may break)"),
+        };
+        format!("{}\nDisk {} / Partition {} · {}\nDisk ID: {}\nPartition ID: {}\nOffset: {} bytes\n\nBack up important data and close other applications before continuing. An interrupted change can cause data loss. Proceed?",change,self.target.disk_number,self.target.partition_number,self.target.model,self.target.disk_id,self.target.partition_id,self.target.offset)
+    }
+}
+#[cfg(windows)]
+pub fn apply(r:&Request,ci_fixture:Option<&std::path::Path>)->io::Result<()>{
+    use std::os::windows::process::CommandExt;
+    r.validate()?;
+    // Request passed as JSON data, never interpolated into a PowerShell script.
+    // Get-Disk UniqueId and GPT partition GUID are revalidated immediately
+    // before calling the documented provider; this is not raw sector editing.
+    let script=r#"$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue';
+[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false);
+$r=ConvertFrom-Json $env:DISKFORGE_REQUEST; $t=$r.target;
+$d=@(Get-Disk | Where-Object UniqueId -eq $t.diskId);
+if($d.Count -ne 1){throw 'Ambiguous or missing disk identity'}; $d=$d[0];
+if($d.Number -ne $t.diskNumber -or $d.Size -ne [uint64]$t.diskSize -or $d.IsBoot -or $d.IsSystem -or $d.IsOffline -or $d.IsReadOnly){throw 'Disk changed or is protected'};
+if($env:DISKFORGE_CI_VHD){
+  if($env:GITHUB_ACTIONS -ne 'true' -or -not $env:RUNNER_TEMP){throw 'CI fixture only'};
+  $path=[IO.Path]::GetFullPath($env:DISKFORGE_CI_VHD);
+  $root=[IO.Path]::GetFullPath($env:RUNNER_TEMP).TrimEnd('\')+'\';
+  if(-not $path.StartsWith($root,[StringComparison]::OrdinalIgnoreCase) -or [IO.Path]::GetFileName($path) -notmatch '^diskforge-test-[0-9a-f-]+\.vhd$'){throw 'Invalid fixture path'};
+  $image=Get-DiskImage -ImagePath $path;
+  $fixture=@($image | Get-Disk);
+  if(-not $image.Attached -or $fixture.Count -ne 1 -or $fixture[0].UniqueId -ne $d.UniqueId -or $d.BusType -ne 'File Backed Virtual' -or $d.Size -ne 536870912){throw 'CI fixture association not verified'};
+}
+$p=@(Get-Partition -DiskNumber $d.Number | Where-Object Guid -eq $t.partitionId);
+if($p.Count -ne 1){throw 'Ambiguous or missing partition identity'}; $p=$p[0];
+if($p.PartitionNumber -ne $t.partitionNumber -or $p.Offset -ne [uint64]$t.offset -or $p.Size -ne [uint64]$t.size -or $p.GptType -ne '{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}' -or $p.IsBoot -or $p.IsSystem -or $p.IsHidden -or $p.IsReadOnly){throw 'Partition changed or is protected'};
+$v=Get-Volume -Partition $p;
+if($v.FileSystem -ne 'NTFS' -or $v.HealthStatus -ne 'Healthy' -or -not $p.DriveLetter){throw 'Only healthy, letter-mounted NTFS data volumes are supported'};
+$bl=Get-BitLockerVolume -MountPoint ($p.DriveLetter + ':');
+if($bl.VolumeStatus -ne 'FullyDecrypted'){throw 'Encrypted or unknown BitLocker state'};
+switch($r.operation.kind){
+ 'resize' {
+    $size=[uint64]$r.operation.value; $limits=Get-PartitionSupportedSize -InputObject $p;
+    if($size -lt $limits.SizeMin -or $size -gt $limits.SizeMax -or $size -eq $p.Size -or $size -gt ([uint64]$d.Size-[uint64]$p.Offset)){throw 'Resize bounds changed'};
+    Resize-Partition -InputObject $p -Size $size -Confirm:$false -ErrorAction Stop;
+    $q=Get-Partition -UniqueId $p.UniqueId;
+    if($q.Guid -ne $p.Guid -or $q.Offset -ne $p.Offset -or $q.Size -ne $size){throw 'Resize verification failed; inspect Disk Management'};
+ }
+ 'label' {
+    $label=[string]$r.operation.value;
+    if($label.Length -lt 1 -or $label.Length -gt 32 -or $label -match '[\\/:*?"<>|\x00-\x1F]'){throw 'Invalid volume label'};
+    Set-Volume -InputObject $v -NewFileSystemLabel $label;
+    if((Get-Volume -Partition $p).FileSystemLabel -cne $label){throw 'Label verification failed'};
+ }
+ 'letter' {
+    $letter=[string]$r.operation.value;
+    if($letter -cnotmatch '^[D-Z]$' -or $letter -eq $p.DriveLetter -or (Get-PSDrive -Name $letter -ErrorAction SilentlyContinue) -or (Get-Volume -DriveLetter $letter -ErrorAction SilentlyContinue)){throw 'Drive letter is invalid or already in use'};
+    Set-Partition -InputObject $p -NewDriveLetter ([char]$letter) -Confirm:$false;
+    $q=Get-Partition -UniqueId $p.UniqueId;
+    if($q.Guid -ne $p.Guid -or [string]$q.DriveLetter -ne $letter){throw 'Letter verification failed'};
+ }
+ default {throw 'Unsupported operation'}
+}
+"#;
+    let json=serde_json::to_string(r).map_err(io::Error::other)?;
+    let root=std::env::var_os("SystemRoot").ok_or_else(||io::Error::other("Windows system directory unavailable"))?;
+    let exe=std::path::PathBuf::from(root).join("System32").join("WindowsPowerShell").join("v1.0").join("powershell.exe");
+    let mut cmd=std::process::Command::new(exe);
+    // Remove inherited fixture override except for explicit CI-only mode.
+    cmd.env_remove("DISKFORGE_CI_VHD").env("DISKFORGE_REQUEST",json);
+    if let Some(path)=ci_fixture{cmd.env("DISKFORGE_CI_VHD",path);}
+    let out=cmd.args(["-NoLogo","-NoProfile","-NonInteractive","-Command",script]).creation_flags(0x08000000).output()?;
+    if !out.status.success(){return Err(io::Error::other(String::from_utf8_lossy(&out.stderr).trim().to_owned()));}
+    Ok(())
+}
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]fn request_roundtrip_and_validation(){
+        let t=Target{disk_id:"A".into(),partition_id:"B".into(),offset:100,size:200,disk_size:500,minimum:Some(100),maximum:Some(400),..Default::default()};
+        let r=Request{target:t.clone(),operation:Operation::Resize(300)};
+        assert!(Request::decode(&r.encode().unwrap()).is_ok());assert!(Request::decode("zz").is_err());
+        assert!(Request{target:t.clone(),operation:Operation::Letter('C')}.validate().is_err());
+        assert!(Request{target:t,operation:Operation::Label("a/b".into())}.validate().is_err());
+    }
+}

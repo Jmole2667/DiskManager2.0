@@ -1,6 +1,6 @@
 // User-initiated read-only duplicate verification. File size groups limit I/O;
 // matching SHA-256 is reported, never delete anything. Hardlink aliases excluded.
-use std::{collections::{BTreeMap,HashMap,HashSet},fs::{self,File},io::{self,Read},path::Path,sync::atomic::{AtomicBool,Ordering}};
+use std::{collections::{BTreeMap,HashMap,HashSet},fs::{self},io::{self,Read},path::Path,sync::atomic::{AtomicBool,Ordering}};
 use sha2::{Digest,Sha256};
 use crate::index::{Index,is_reparse};
 #[derive(Debug,Clone)]
@@ -14,7 +14,7 @@ fn digest(path:&Path,expected:u64,cancel:&AtomicBool)->io::Result<[u8;32]>{
         use std::os::windows::fs::OpenOptionsExt;
         fs::OpenOptions::new().read(true).custom_flags(0x00200000).open(path)?
     };
-    #[cfg(not(windows))] let mut f=File::open(path)?;
+    #[cfg(not(windows))] let mut f=fs::File::open(path)?;
     let before=f.metadata()?;
     if !before.is_file()||is_reparse(&before)||before.len()!=expected||before.modified().ok()!=old.modified().ok(){return Err(io::Error::other("File changed"));}
     let mut h=Sha256::new();let mut buffer=vec![0u8;256*1024];let mut read=0u64;

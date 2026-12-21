@@ -2,7 +2,7 @@
 // versioned and structurally validated before use. A saved snapshot is stale
 // until a supported journal proves it still reflects the volume.
 use bincode::Options;
-use crate::index::{Index,Item,Engine};
+use crate::index::{Index,Engine};
 use std::{collections::{HashMap,HashSet},fs,io,path::{Component,Path},sync::atomic::{AtomicBool,Ordering}};
 const LIMIT:u64=512*1024*1024;
 const MAGIC:&[u8;8]=b"DFIDX004";
@@ -109,7 +109,7 @@ pub fn replay(i:&mut Index,cancel:&AtomicBool)->io::Result<Replay>{
 pub fn replay(_: &mut Index,_:&AtomicBool)->io::Result<Replay>{Ok(Replay::FullScanRequired)}
 #[cfg(test)]
 mod tests{
-    use super::*;
+    use super::*;use crate::index::Item;
     #[test]fn delta_and_invalid_cache(){
         let root=std::env::temp_dir();
         let mut i=Index{root,items:vec![Item{directory:true,first:1,end:2,logical:5,allocated:8,..Default::default()},Item{name:"a".into(),logical:5,allocated:8,..Default::default()}],..Default::default()};

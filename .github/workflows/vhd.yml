@@ -6,6 +6,8 @@ on:
     paths:
       - 'src/allocation.rs'
       - 'src/planner.rs'
+      - 'src/operations.rs'
+      - 'src/bin/df-admin.rs'
       - 'src/native.rs'
       - 'tests/disposable-vhd.ps1'
       - '.github/workflows/vhd.yml'
@@ -20,7 +22,7 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup default stable-x86_64-pc-windows-msvc
-      - run: cargo build --release --bin md-bench
+      - run: cargo build --release --bin md-bench --bin df-admin
       - name: Validate disposable virtual disk only
         shell: pwsh
         run: ./tests/disposable-vhd.ps1
