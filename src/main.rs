@@ -29,7 +29,7 @@ struct App {
     cache_path:Option<PathBuf>,cache_rx:Option<Receiver<Result<(Index,cache::Replay),String>>>,
     cache_save_rx:Option<Receiver<Result<(),String>>>,cache_status:String,cache_enabled:bool,cached:bool,watch_rx:Option<Receiver<Result<bool,String>>>,watch_next:Instant,watch_enabled:bool,
     map_drive:String,map_rx:Option<Receiver<Result<(String,allocation::Map),String>>>,map_result:Option<Result<(String,allocation::Map),String>>,map_cancel:Arc<AtomicBool>,
-    plan_disk:String,plan_part:String,plan_size:String,plan_rx:Option<Receiver<Result<planner::Target,String>>>,plan_target:Option<Result<planner::Target,String>>,operation:usize,plan_value:String,plan_confirm:bool,
+    plan_disk:String,plan_part:String,plan_size:String,plan_rx:Option<Receiver<Result<planner::Target,String>>>,plan_target:Option<Result<planner::Target,String>>,operation:usize,plan_value:String,plan_phrase:String,plan_confirm:bool,
     op_rx:Option<Receiver<Result<(),String>>>,op_status:String,
     read_rx:Option<Receiver<Result<readbench::ResultSet,String>>>,read_result:Option<Result<readbench::ResultSet,String>>,
     history:history::History,history_path:Option<PathBuf>,history_status:String,save_history:bool,
@@ -119,12 +119,11 @@ impl Updates {
         }
     }
 }
-impl App{
-    fn new(cc:&eframe::CreationContext<'_>)->Self{
-        // Select the app's theme independently of the Windows system theme.
+fn configure_theme(ctx:&egui::Context){
+    // Select the app's theme independently of the Windows system theme.
         // Otherwise egui switches the text/style back to light on the next frame.
-        cc.egui_ctx.set_theme(egui::Theme::Dark);
-        let mut style=(*cc.egui_ctx.style()).clone();
+        ctx.set_theme(egui::Theme::Dark);
+        let mut style=(*ctx.style()).clone();
         style.visuals=egui::Visuals::dark();style.visuals.panel_fill=BG;style.visuals.window_fill=PANEL;
         style.visuals.faint_bg_color=PANEL;style.visuals.selection.bg_fill=Color32::from_rgb(39,86,91);
         style.visuals.override_text_color=Some(TEXT);
@@ -145,7 +144,26 @@ impl App{
         style.text_styles.insert(egui::TextStyle::Body,egui::FontId::proportional(15.0));
         style.text_styles.insert(egui::TextStyle::Button,egui::FontId::proportional(14.0));
         style.text_styles.insert(egui::TextStyle::Small,egui::FontId::proportional(12.0));
-        cc.egui_ctx.set_style(style);
+        ctx.set_style(style);
+}
+
+#[cfg(test)]
+mod ui_tests{
+    use super::*;
+    fn luminance(c:Color32)->f32{
+        let f=|x:u8|{let n=x as f32/255.0;if n<=0.04045{n/12.92}else{((n+0.055)/1.055).powf(2.4)}};
+        0.2126*f(c.r())+0.7152*f(c.g())+0.0722*f(c.b())
+    }
+    #[test]fn theme_and_contrast(){
+        let ctx=egui::Context::default();ctx.set_theme(egui::Theme::Light);configure_theme(&ctx);
+        let style=ctx.style();assert!(style.visuals.dark_mode);assert_eq!(style.visuals.panel_fill,BG);
+        assert_eq!(style.visuals.override_text_color,Some(TEXT));
+        for fg in [TEXT,MUTED,ACCENT]{for bg in [BG,PANEL]{assert!((luminance(fg)+0.05)/(luminance(bg)+0.05)>4.5);}}
+    }
+}
+impl App{
+    fn new(cc:&eframe::CreationContext<'_>)->Self{
+        configure_theme(&cc.egui_ctx);
         let history_path=history::data_dir().map(|p|p.join("history.json"));
         let (history,history_status)=match history_path.as_deref().map(history::History::load){
             Some(Ok(h))=>(h,String::new()),Some(Err(e))=>(history::History::default(),format!("History unavailable: {e}")),
@@ -158,7 +176,7 @@ impl App{
             progress:Arc::new(Progress::default()),cancel:Arc::new(AtomicBool::new(false)),engine:Engine::Auto,folder:0,child_sort:vec![],
             search_term:String::new(),extension:String::new(),export_path:String::new(),export_status:String::new(),export_rx:None,min_mb:"0".into(),search_rx:None,hits:vec![],dup_rx:None,dup_result:None,dup_cancel:Arc::new(AtomicBool::new(false)),health_rx:None,health_result:vec![],cache_path,cache_rx:None,cache_save_rx:None,cache_status:String::new(),cache_enabled,cached:false,watch_rx:None,watch_next:Instant::now()+Duration::from_secs(30),watch_enabled:false,read_rx:None,read_result:None,history,history_path,history_status,save_history,
             map_drive:"C:".into(),map_rx:None,map_result:None,map_cancel:Arc::new(AtomicBool::new(false)),
-            plan_disk:"0".into(),plan_part:"1".into(),plan_size:String::new(),plan_rx:None,plan_target:None,operation:0,plan_value:String::new(),plan_confirm:false,op_rx:None,op_status:String::new(),
+            plan_disk:"0".into(),plan_part:"1".into(),plan_size:String::new(),plan_rx:None,plan_target:None,operation:0,plan_value:String::new(),plan_phrase:String::new(),plan_confirm:false,op_rx:None,op_status:String::new(),
             bench_path:String::new(),bench_rx:None,bench_results:vec![],bench_cancel:Arc::new(AtomicBool::new(false)),
             #[cfg(windows)] updates:Updates::new(),};
         a.refresh(cc.egui_ctx.clone());if a.cache_enabled{a.load_cache(cc.egui_ctx.clone());}a
@@ -288,7 +306,7 @@ impl App{
         let(Ok(disk),Ok(part))=(self.plan_disk.trim().parse::<u32>(),self.plan_part.trim().parse::<u32>())else{
             self.plan_target=Some(Err("Enter numeric disk and partition numbers".into()));return;
         };
-        let(tx,rx)=mpsc::channel();self.plan_rx=Some(rx);self.plan_target=None;self.plan_size.clear();self.plan_value.clear();self.plan_confirm=false;
+        let(tx,rx)=mpsc::channel();self.plan_rx=Some(rx);self.plan_target=None;self.plan_size.clear();self.plan_value.clear();self.plan_phrase.clear();self.plan_confirm=false;
         std::thread::spawn(move||{let _=tx.send(planner::query(disk,part).map_err(|e|e.to_string()));ctx.request_repaint();});
     }
     fn map_ui(&mut self,ui:&mut egui::Ui,ctx:&egui::Context){
@@ -345,11 +363,14 @@ impl App{
 Partition ID: {}",t.disk_id,t.partition_id)).small().color(MUTED));
                 if t.blocked{ui.colored_label(Color32::LIGHT_YELLOW,format!("Blocked: {}",t.reason));return;}
                 if !t.reason.is_empty(){ui.colored_label(Color32::LIGHT_YELLOW,&t.reason);}
-                if ui.horizontal(|ui|{
+                if ui.horizontal_wrapped(|ui|{
                     ui.selectable_value(&mut self.operation,0,"Resize").changed()|
                     ui.selectable_value(&mut self.operation,1,"Label").changed()|
-                    ui.selectable_value(&mut self.operation,2,"Drive letter").changed()
-                }).inner{self.plan_confirm=false;self.plan_value.clear();}
+                    ui.selectable_value(&mut self.operation,2,"Drive letter").changed()|
+                    ui.selectable_value(&mut self.operation,3,"Create after").changed()|
+                    ui.selectable_value(&mut self.operation,4,"Format").changed()|
+                    ui.selectable_value(&mut self.operation,5,"Delete").changed()
+                }).inner{self.plan_confirm=false;self.plan_value.clear();self.plan_phrase.clear();self.plan_size.clear();}
                 let mut request=None;
                 if self.operation==0{if let(Some(min),Some(max))=(t.minimum,t.maximum){
                     ui.label(format!("Windows supports {} to {}",gib(min),gib(max)));
@@ -361,16 +382,39 @@ Partition ID: {}",t.disk_id,t.partition_id)).small().color(MUTED));
                         }
                     }
                 }else{ui.label("No supported resize range.");}}
-                else{
+                else if self.operation==1||self.operation==2{
                     ui.horizontal(|ui|{ui.label(if self.operation==1{"New volume label"}else{"New letter (D–Z)"});
                         if ui.add(egui::TextEdit::singleline(&mut self.plan_value).desired_width(160.0)).changed(){self.plan_confirm=false;}});
                     if self.operation==1{request=Some(operations::Request{target:t.clone(),operation:operations::Operation::Label(self.plan_value.clone())});}
                     else if self.plan_value.len()==1{request=Some(operations::Request{target:t.clone(),operation:operations::Operation::Letter(self.plan_value.chars().next().unwrap().to_ascii_uppercase())});}
                 }
+                else if self.operation==3{
+                    ui.label("Create a new NTFS volume immediately after the selected partition, only if Windows verifies contiguous unallocated space.");
+                    ui.horizontal(|ui|{
+                        ui.label("Size MiB");if ui.add(egui::TextEdit::singleline(&mut self.plan_size).desired_width(80.0)).changed(){self.plan_confirm=false;}
+                        ui.label("Label");if ui.add(egui::TextEdit::singleline(&mut self.plan_value).desired_width(150.0)).changed(){self.plan_confirm=false;}
+                    });
+                    if let Some(size)=self.plan_size.parse::<u64>().ok().and_then(|s|s.checked_mul(1024*1024)){
+                        request=Some(operations::Request{target:t.clone(),operation:operations::Operation::Create{size,label:self.plan_value.clone()}});
+                    }
+                }else{
+                    let keyword=if self.operation==4{"FORMAT"}else{"DELETE"};
+                    ui.colored_label(Color32::LIGHT_RED,"PERMANENT DATA LOSS: all existing files on this exact partition will be lost. No undo.");
+                    if self.operation==4{
+                        ui.horizontal(|ui|{ui.label("New NTFS label");if ui.add(egui::TextEdit::singleline(&mut self.plan_value).desired_width(150.0)).changed(){self.plan_confirm=false;}});
+                    }
+                    let phrase=operations::destructive_phrase(&t,keyword);
+                    ui.label(format!("Type exactly: {phrase}"));
+                    if ui.add(egui::TextEdit::singleline(&mut self.plan_phrase).desired_width(300.0)).changed(){self.plan_confirm=false;}
+                    if self.plan_phrase==phrase{
+                        let operation=if self.operation==4{operations::Operation::Format{label:self.plan_value.clone(),confirmation:self.plan_phrase.clone()}}else{operations::Operation::Delete{confirmation:self.plan_phrase.clone()}};
+                        request=Some(operations::Request{target:t.clone(),operation});
+                    }
+                }
                 if let Some(r)=request{match r.validate(){
                     Ok(())=>{
                         ui.colored_label(Color32::LIGHT_YELLOW,"Back up data first. Resizing can cause data loss if interrupted; changing a letter can break shortcuts.");
-                        ui.checkbox(&mut self.plan_confirm,"I verified the target and understand the consequences");
+                        ui.checkbox(&mut self.plan_confirm,"I verified the exact target, made a backup and understand the consequences");
                         let idle=self.scan_rx.is_none()&&self.bench_rx.is_none()&&self.read_rx.is_none()&&self.dup_rx.is_none()&&self.map_rx.is_none()&&self.cache_rx.is_none()&&self.cache_save_rx.is_none();
                         if ui.add_enabled(self.plan_confirm&&idle,egui::Button::new("Review & request administrator approval")).clicked(){self.launch_operation(r,ctx.clone());}
                     },
@@ -515,22 +559,21 @@ Partition ID: {}",t.disk_id,t.partition_id)).small().color(MUTED));
         });
         let n=&i.items[self.folder];ui.label(format!("{} logical  ·  {} known allocated  ·  {} files  ·  {} hardlink aliases",gib(n.logical),gib(n.allocated),n.files,n.links));
         ui.label(RichText::new("Allocation counts each known file ID once across the scan; not a reclaimable-byte estimate.").color(MUTED).small());
-        if let Some(id)=treemap(ui,&i,&self.child_sort){if i.items[id].directory{self.set_folder(id);}}
         let mut next=None;
-        egui::ScrollArea::vertical().show_rows(ui,38.0,self.child_sort.len(),|ui,range|{
-            for k in range{
-                let id=self.child_sort[k];let item=&i.items[id];
-                ui.horizontal(|ui|{
-                    let name=item.name.to_string_lossy();
-                    let label=if item.directory{format!("▸ {name}")}else{name.into_owned()};
-                    if ui.add_sized([ui.available_width()*0.55,30.0],egui::Button::new(label).frame(false)).clicked() && item.directory{next=Some(id);}
-                    ui.label(gib(item.logical));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
-                        ui.label(if item.unknown_alloc>0{format!("{} known",gib(item.allocated))}else{gib(item.allocated)});
-                    });
+        if ui.available_width()>760.0{
+            ui.columns(2,|cols|{
+                card(&mut cols[0],|ui|{
+                    ui.heading("Space distribution");ui.label(RichText::new("Click a folder to drill down").small().color(MUTED));
+                    if let Some(id)=treemap(ui,&i,&self.child_sort){if i.items[id].directory{next=Some(id);}}
                 });
-            }
-        });
+                card(&mut cols[1],|ui|{
+                    ui.heading("Folder contents");if let Some(id)=folder_list(ui,&i,&self.child_sort){next=Some(id);}
+                });
+            });
+        }else{
+            card(ui,|ui|{ui.heading("Space distribution");if let Some(id)=treemap(ui,&i,&self.child_sort){if i.items[id].directory{next=Some(id);}}});
+            if let Some(id)=folder_list(ui,&i,&self.child_sort){next=Some(id);}
+        }
         if let Some(id)=next{self.set_folder(id);}
     }
     fn search_ui(&mut self,ui:&mut egui::Ui,ctx:&egui::Context){
@@ -688,7 +731,7 @@ Partition ID: {}",t.disk_id,t.partition_id)).small().color(MUTED));
             ui.heading("Updates");ui.label(concat!("DiskForge ",env!("CARGO_PKG_VERSION")));
             #[cfg(windows)] self.updates.ui(ui,ctx,self.scan_rx.is_none()&&self.bench_rx.is_none()&&self.dup_rx.is_none()&&self.health_rx.is_none()&&self.cache_rx.is_none()&&self.cache_save_rx.is_none()&&self.read_rx.is_none()&&self.map_rx.is_none()&&self.plan_rx.is_none()&&self.export_rx.is_none()&&self.watch_rx.is_none()&&self.op_rx.is_none());
             ui.hyperlink_to("GitHub repository","https://github.com/Jmole2667/DiskManager2.0");
-            ui.label(RichText::new("Scan and diagnostics are read-only. Partition changes require an elevated helper; no file deletion or telemetry.").color(MUTED));
+            ui.label(RichText::new("Scan and diagnostics are read-only. Partition format/delete permanently remove data. No individual-file cleanup or telemetry.").color(MUTED));
         });
     }
 }
@@ -740,11 +783,28 @@ fn volume_row(ui:&mut egui::Ui,v:&Volume)->bool{
 }
 // Bounded, proportional treemap for the current directory. Split the longest
 // dimension recursively into near-equal weight groups; the tail is aggregated.
+fn folder_list(ui:&mut egui::Ui,i:&Index,sorted:&[usize])->Option<usize>{
+    let mut next=None;
+    ui.horizontal(|ui|{ui.label(RichText::new("Name").small().color(MUTED));ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{ui.label(RichText::new("Allocated / logical").small().color(MUTED));});});
+    ui.separator();
+    let height=ui.available_height().max(180.0).min(390.0);
+    egui::ScrollArea::vertical().max_height(height).show_rows(ui,36.0,sorted.len(),|ui,range|{
+        for k in range{let id=sorted[k];let n=&i.items[id];
+            ui.horizontal(|ui|{
+                let label=if n.directory{format!("▸ {}",n.name.to_string_lossy())}else{n.name.to_string_lossy().into_owned()};
+                if ui.add_sized([ui.available_width()*0.53,28.0],egui::Button::new(label).frame(false)).on_hover_text(i.path(id).to_string_lossy()).clicked()&&n.directory{next=Some(id);}
+                ui.label(gib(n.logical));ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
+                    ui.label(RichText::new(if n.unknown_alloc>0{format!("{} known",gib(n.allocated))}else{gib(n.allocated)}).small().color(MUTED));
+                });
+            });
+        }
+    });next
+}
 fn treemap(ui:&mut egui::Ui,idx:&Index,children:&[usize])->Option<usize>{
     let mut tiles:Vec<(Option<usize>,u64)>=children.iter().take(30).filter_map(|&id|{let bytes=idx.items[id].logical;(bytes>0).then_some((Some(id),bytes))}).collect();
     let other=children.iter().skip(30).map(|&id|idx.items[id].logical).fold(0u64,u64::saturating_add);if other>0{tiles.push((None,other));}
     if tiles.is_empty(){return None;}
-    let(rect,_)=ui.allocate_exact_size(Vec2::new(ui.available_width(),205.0),Sense::hover());
+    let(rect,_)=ui.allocate_exact_size(Vec2::new(ui.available_width(),(ui.available_height()-28.0).clamp(205.0,380.0)),Sense::hover());
     let mut stack=vec![(rect,0,tiles.len())];let mut result=None;
     while let Some((r,lo,hi))=stack.pop(){
         if hi-lo==1{
@@ -793,12 +853,25 @@ impl eframe::App for App{
         });
         egui::CentralPanel::default().frame(egui::Frame::new().fill(BG).inner_margin(18)).show(ctx,|ui|match self.tab{
             Tab::Overview|Tab::Disks=>self.disks(ui,ctx),Tab::Space=>self.space(ui,ctx),Tab::Search=>self.search_ui(ui,ctx),
-            Tab::History=>self.history_ui(ui),Tab::Bench=>self.bench_ui(ui,ctx),Tab::Settings=>self.settings(ui,ctx),
-            Tab::Health=>self.health_ui(ui,ctx),Tab::Allocation=>self.map_ui(ui,ctx),Tab::Planner=>self.planner_ui(ui,ctx)
+            Tab::History=>self.history_ui(ui),
+            Tab::Bench=>{egui::ScrollArea::vertical().show(ui,|ui|self.bench_ui(ui,ctx));},
+            Tab::Settings=>{egui::ScrollArea::vertical().show(ui,|ui|self.settings(ui,ctx));},
+            Tab::Health=>{egui::ScrollArea::vertical().show(ui,|ui|self.health_ui(ui,ctx));},
+            Tab::Allocation=>{egui::ScrollArea::vertical().show(ui,|ui|self.map_ui(ui,ctx));},
+            Tab::Planner=>{egui::ScrollArea::vertical().show(ui,|ui|self.planner_ui(ui,ctx));}
         });
     }
 }
 fn main()->eframe::Result<()>{
+    let args:Vec<_>=std::env::args_os().skip(1).collect();
+    let initial=if args.len()==2&&args[0]=="--scan"{Some(PathBuf::from(&args[1]))}else{None};
     let options=eframe::NativeOptions{viewport:egui::ViewportBuilder::default().with_inner_size([1100.0,740.0]).with_min_inner_size([760.0,480.0]),..Default::default()};
-    eframe::run_native("DiskForge",options,Box::new(|cc|Ok(Box::new(App::new(cc)))))
+    eframe::run_native("DiskForge",options,Box::new(move|cc|{
+        let mut app=App::new(cc);
+        if let Some(path)=initial{
+            app.cache_rx=None;app.scan_path=path.to_string_lossy().into_owned();app.tab=Tab::Space;
+            app.start_scan(cc.egui_ctx.clone());
+        }
+        Ok(Box::new(app))
+    }))
 }

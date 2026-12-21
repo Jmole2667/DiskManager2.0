@@ -87,16 +87,25 @@ jobs:
         run: |
           $dest = Join-Path $env:RUNNER_TEMP 'MoleDisk-smoke'
           $setup = (Resolve-Path dist\DiskForge-Setup.exe).Path
-          $proc = Start-Process $setup -ArgumentList @('/SP-', '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', ('/DIR="' + $dest + '"')) -PassThru -Wait
+          $proc = Start-Process $setup -ArgumentList @('/SP-', '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/TASKS=explorermenu', ('/DIR="' + $dest + '"')) -PassThru -Wait
           if ($proc.ExitCode -ne 0) { throw "Installer exit code: $($proc.ExitCode)" }
           foreach ($file in @('moledisk.exe', 'md-bench.exe', 'df-admin.exe')) {
             $installed = Join-Path $dest $file
             if (-not (Test-Path $installed)) { throw "Missing installed file: $file" }
             if ((Get-FileHash $installed).Hash -ne (Get-FileHash "target/release/$file").Hash) { throw "Installed file mismatch: $file" }
           }
+          foreach ($kind in @('Directory','Drive')) {
+            $key="HKCU:\Software\Classes\$kind\shell\DiskForge.Analyse\command"
+            if (-not (Test-Path $key)) { throw "Missing context menu: $kind" }
+            $command=(Get-Item $key).GetValue('')
+            if ($command -notlike '*moledisk.exe*--scan*') { throw "Invalid context menu command: $command" }
+          }
           $uninstaller = Join-Path $dest 'unins000.exe'
           $proc = Start-Process $uninstaller -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -PassThru -Wait
           if ($proc.ExitCode -ne 0) { throw "Uninstall failed" }
+          foreach ($kind in @('Directory','Drive')) {
+            if (Test-Path "HKCU:\Software\Classes\$kind\shell\DiskForge.Analyse") { throw "Explorer integration not removed" }
+          }
       - name: Package checksum
         shell: pwsh
         run: |
@@ -144,6 +153,6 @@ jobs:
           fi
           (cd dist && sha256sum -c DiskForge-Setup.exe.sha256 && sha256sum -c MoleDisk-Setup.exe.sha256)
           gh release create "$tag" --target "$COMMIT" --title "DiskForge $tag" --draft \
-            --notes "Windows x64 per-user installer. Read-only native scanner, optional cached index, conservative NTFS journal replay, SHA-256 duplicate verification, device health, file read benchmark, allocation heatmap, CSV export, bounded partition resize, drive letter and label changes through an elevated helper tested on a disposable VHD, plus experimental NTFS diagnostics. Unsigned executable." \
+            --notes "Windows x64 per-user installer. Read-only native scanner, optional cached index, conservative NTFS journal replay, SHA-256 duplicate verification, device health, file read benchmark, allocation heatmap, CSV export, partition resize, drive letter, label, create-after, format and delete through an elevated helper tested on a disposable VHD, plus experimental NTFS diagnostics. Unsigned executable." \
             dist/DiskForge-Setup.exe dist/DiskForge-Setup.exe.sha256 dist/MoleDisk-Setup.exe dist/MoleDisk-Setup.exe.sha256
           gh release edit "$tag" --draft=false --latest

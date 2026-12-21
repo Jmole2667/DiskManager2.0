@@ -43,6 +43,13 @@ Type: files; Name: "{userdesktop}\MoleDisk.lnk"
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a desktop shortcut"; Flags: unchecked
+Name: "explorermenu"; Description: "Add Analyse with DiskForge to Explorer folder and drive menus"; Flags: unchecked
+
+[Registry]
+Root: HKCU; Subkey: "Software\Classes\Directory\shell\DiskForge.Analyse"; ValueType: string; ValueName: ""; ValueData: "Analyse with DiskForge"; Flags: uninsdeletekey; Tasks: explorermenu
+Root: HKCU; Subkey: "Software\Classes\Directory\shell\DiskForge.Analyse\command"; ValueType: string; ValueName: ""; ValueData: """{app}\moledisk.exe"" --scan ""%1"""; Tasks: explorermenu
+Root: HKCU; Subkey: "Software\Classes\Drive\shell\DiskForge.Analyse"; ValueType: string; ValueName: ""; ValueData: "Analyse with DiskForge"; Flags: uninsdeletekey; Tasks: explorermenu
+Root: HKCU; Subkey: "Software\Classes\Drive\shell\DiskForge.Analyse\command"; ValueType: string; ValueName: ""; ValueData: """{app}\moledisk.exe"" --scan ""%1."""; Tasks: explorermenu
 
 [Run]
 Filename: "{app}\moledisk.exe"; Description: "Launch DiskForge"; Flags: nowait postinstall skipifsilent

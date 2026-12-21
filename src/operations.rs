@@ -5,7 +5,11 @@ use serde::{Serialize,Deserialize};
 use std::io;
 #[derive(Debug,Clone,Serialize,Deserialize)]
 #[serde(tag="kind",content="value",rename_all="snake_case")]
-pub enum Operation{Resize(u64),Label(String),Letter(char)}
+pub enum Operation{Resize(u64),Label(String),Letter(char),Create{size:u64,label:String},Format{label:String,confirmation:String},Delete{confirmation:String}}
+fn label_valid(label:&str)->bool{
+    !label.is_empty()&&label.encode_utf16().count()<=32&&!label.chars().any(|c|c.is_control()||"\\/:*?\"<>|".contains(c))
+}
+pub fn destructive_phrase(t:&Target,action:&str)->String{format!("{action} DISK {} PARTITION {}",t.disk_number,t.partition_number)}
 #[derive(Debug,Clone,Serialize,Deserialize)]
 pub struct Request{pub target:Target,pub operation:Operation}
 impl Request{
@@ -17,10 +21,19 @@ impl Request{
         match &self.operation{
             Operation::Resize(size)=>{planner::resize(t,*size)?;},
             Operation::Label(label)=>{
-                if label.encode_utf16().count()>32||label.is_empty()||label.chars().any(|c|c.is_control()||"\\/:*?\"<>|".contains(c)){return Err(io::Error::other("Volume label must be 1–32 UTF-16 units without invalid characters"));}
+                if !label_valid(label){return Err(io::Error::other("Volume label must be 1–32 UTF-16 units without invalid characters"));}
             },
             Operation::Letter(c)=>{
                 if !('D'..='Z').contains(c){return Err(io::Error::other("Choose an uppercase drive letter D–Z"));}
+            },
+            Operation::Create{size,label}=>{
+                if *size<32*1024*1024||!label_valid(label)||t.offset.checked_add(t.size).and_then(|x|x.checked_add(*size)).is_none_or(|x|x>t.disk_size){return Err(io::Error::other("Requires a valid label and at least 32 MiB unallocated space after the selected partition"));}
+            },
+            Operation::Format{label,confirmation}=>{
+                if !label_valid(label)||*confirmation!=destructive_phrase(t,"FORMAT"){return Err(io::Error::other("Exact destructive confirmation phrase required"));}
+            },
+            Operation::Delete{confirmation}=>{
+                if *confirmation!=destructive_phrase(t,"DELETE"){return Err(io::Error::other("Exact destructive confirmation phrase required"));}
             },
         }
         Ok(())
@@ -39,6 +52,9 @@ impl Request{
             Operation::Resize(n)=>format!("Resize from {} to {} ({} → {} bytes)",crate::model::gib(self.target.size),crate::model::gib(*n),self.target.size,n),
             Operation::Label(s)=>format!("Change volume label to {s:?}"),
             Operation::Letter(c)=>format!("Change drive letter to {c}: (existing shortcuts and applications may break)"),
+            Operation::Create{size,label}=>format!("Create a new {} NTFS partition immediately after this partition in verified free space, label {label:?}",crate::model::gib(*size)),
+            Operation::Format{label,..}=>format!("PERMANENT DATA LOSS: quick-format this entire existing partition as NTFS, label {label:?}. All existing files on the selected partition will be lost."),
+            Operation::Delete{..}=>"PERMANENT DATA LOSS: remove this entire existing partition. ALL files on this selected partition will be lost.".into(),
         };
         format!("{}\nDisk {} / Partition {} · {}\nDisk ID: {}\nPartition ID: {}\nOffset: {} bytes\n\nBack up important data and close other applications before continuing. An interrupted change can cause data loss. Proceed?",change,self.target.disk_number,self.target.partition_number,self.target.model,self.target.disk_id,self.target.partition_id,self.target.offset)
     }
@@ -93,6 +109,41 @@ switch($r.operation.kind){
     $q=Get-Partition -UniqueId $p.UniqueId;
     if($q.Guid -ne $p.Guid -or [string]$q.DriveLetter -ne $letter){throw 'Letter verification failed'};
  }
+ 'create' {
+    $size=[uint64]$r.operation.value.size; $label=[string]$r.operation.value.label;
+    if($label.Length -lt 1 -or $label.Length -gt 32 -or $label -match '[\\/:*?"<>|\x00-\x1F]' -or $size -lt 32MB -or $size % 1MB -ne 0){throw 'Invalid creation parameters'};
+    $offset=[uint64]$p.Offset+[uint64]$p.Size; $remain=$offset%1MB; if($remain -ne 0){$offset+=1MB-$remain};
+    if($offset -ge $d.Size -or $size -gt ([uint64]$d.Size-$offset) -or $size -gt $d.LargestFreeExtent){throw 'Insufficient contiguous free space'};
+    $end=$offset+$size;
+    foreach($other in Get-Partition -DiskNumber $d.Number){
+       if([uint64]$other.Offset -lt $end -and ([uint64]$other.Offset+[uint64]$other.Size) -gt $offset){throw 'Creation overlaps an existing partition'};
+    }
+    $new=New-Partition -InputObject $d -Offset $offset -Size $size -AssignDriveLetter -ErrorAction Stop;
+    if($new.DiskNumber -ne $d.Number -or $new.Offset -ne $offset -or $new.Size -ne $size -or [string]::IsNullOrWhiteSpace($new.Guid) -or $new.Guid -eq $p.Guid -or $new.IsBoot -or $new.IsSystem){throw 'New partition identity could not be verified. Inspect Disk Management; no format attempted'};
+    # Format only the newly created, independently identified partition.
+    $currentDisk=Get-Disk -Number $d.Number;
+    if($currentDisk.UniqueId -ne $d.UniqueId -or $currentDisk.IsBoot -or $currentDisk.IsSystem){throw 'Disk identity changed. No format attempted'};
+    $verify=Get-Partition -DiskNumber $d.Number -PartitionNumber $new.PartitionNumber;
+    if($verify.Guid -ne $new.Guid -or $verify.Offset -ne $offset -or $verify.Size -ne $size){throw 'New partition changed. No format attempted'};
+    $oldVolume=Get-Volume -Partition $verify -ErrorAction SilentlyContinue;
+    if($oldVolume -and $oldVolume.FileSystem -and $oldVolume.FileSystem -ne 'RAW' -and $oldVolume.FileSystem -ne 'Unknown'){throw 'Unexpected existing filesystem; not formatting'};
+    Format-Volume -Partition $verify -FileSystem NTFS -NewFileSystemLabel $label -Confirm:$false -ErrorAction Stop | Out-Null;
+    $actual=Get-Volume -Partition $verify;
+    if($actual.FileSystem -ne 'NTFS' -or $actual.FileSystemLabel -cne $label){throw 'Created partition verification failed'};
+ }
+ 'format' {
+    $label=[string]$r.operation.value.label;
+    if($r.operation.value.confirmation -cne ("FORMAT DISK "+$d.Number+" PARTITION "+$p.PartitionNumber) -or $label.Length -lt 1 -or $label.Length -gt 32 -or $label -match '[\\/:*?"<>|\x00-\x1F]'){throw 'Invalid format confirmation'};
+    Format-Volume -Partition $p -FileSystem NTFS -NewFileSystemLabel $label -Confirm:$false -ErrorAction Stop | Out-Null;
+    $q=Get-Partition -DiskNumber $d.Number -PartitionNumber $p.PartitionNumber;
+    $actual=Get-Volume -Partition $q;
+    if($q.Guid -ne $p.Guid -or $q.Offset -ne $p.Offset -or $q.Size -ne $p.Size -or $actual.FileSystemLabel -cne $label -or $actual.FileSystem -ne 'NTFS'){throw 'Format verification failed; inspect Disk Management'};
+ }
+ 'delete' {
+    if($r.operation.value.confirmation -cne ("DELETE DISK "+$d.Number+" PARTITION "+$p.PartitionNumber)){throw 'Invalid delete confirmation'};
+    Remove-Partition -InputObject $p -Confirm:$false -ErrorAction Stop;
+    if(@(Get-Partition -DiskNumber $d.Number | Where-Object Guid -eq $p.Guid).Count -ne 0){throw 'Delete verification failed; inspect Disk Management'};
+ }
  default {throw 'Unsupported operation'}
 }
 "#;
@@ -115,7 +166,10 @@ mod tests{
         let r=Request{target:t.clone(),operation:Operation::Resize(300)};
         assert!(Request::decode(&r.encode().unwrap()).is_ok());assert!(Request::decode("zz").is_err());
         assert!(Request{target:t.clone(),operation:Operation::Letter('C')}.validate().is_err());
-        assert!(Request{target:t,operation:Operation::Label("a/b".into())}.validate().is_err());
+        assert!(Request{target:t.clone(),operation:Operation::Label("a/b".into())}.validate().is_err());
+        assert!(Request{target:t.clone(),operation:Operation::Delete{confirmation:"DELETE".into()}}.validate().is_err());
+        assert!(Request{target:t.clone(),operation:Operation::Delete{confirmation:destructive_phrase(&t,"DELETE")}}.validate().is_ok());
+        assert!(Request{target:t,operation:Operation::Create{size:32*1024*1024,label:"valid".into()}}.validate().is_err());
     }
 }
 

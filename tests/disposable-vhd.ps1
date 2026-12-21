@@ -83,7 +83,29 @@ try {
     $hex=[Convert]::ToHexString([Text.Encoding]::UTF8.GetBytes($json))
     & target/release/df-admin.exe --ci-request $path $hex
     if ($LASTEXITCODE -eq 0 -or (Get-Volume -Partition $after).FileSystemLabel -ne 'DFRename') { throw 'Stale partition request was not rejected' }
-    Write-Host 'VHD fixture: actual helper resized, renamed and changed drive letter; stale request rejected; fixture file preserved.'  
+    function Invoke-FixtureRequest($partition,$operation){
+        $disk=Get-FixtureDisk
+        if($disk.UniqueId -ne $identity -or $partition.DiskNumber -ne $disk.Number){throw 'Fixture identity changed'}
+        $target=@{diskNumber=[uint32]$disk.Number;partitionNumber=[uint32]$partition.PartitionNumber;model=[string]$disk.FriendlyName;diskId=[string]$disk.UniqueId;partitionId=[string]$partition.Guid;offset=[uint64]$partition.Offset;size=[uint64]$partition.Size;diskSize=[uint64]$disk.Size;minimum=$null;maximum=$null;blocked=$false;reason=""}
+        $json=@{target=$target;operation=$operation}|ConvertTo-Json -Compress -Depth 6
+        $hex=[Convert]::ToHexString([Text.Encoding]::UTF8.GetBytes($json))
+        & target/release/df-admin.exe --ci-request $path $hex
+        if($LASTEXITCODE -ne 0){throw "Helper request failed: $($operation.kind)"}
+    }
+    $oldFile="$($letter):\test.bin"
+    $oldHash=(Get-FileHash -LiteralPath $oldFile -Algorithm SHA256).Hash
+    Invoke-FixtureRequest $after @{kind='create';value=@{size=[uint64](64MB);label='DFScratch'}}
+    $new=@(Get-Partition -DiskNumber $d.Number | Where-Object { $_.Offset -ge ($after.Offset+$after.Size) -and $_.Size -eq 64MB })
+    if($new.Count -ne 1 -or $new[0].Guid -eq $after.Guid -or (Get-Volume -Partition $new[0]).FileSystemLabel -ne 'DFScratch'){throw 'Create fixture verification failed'}
+    $new=$new[0]
+    $scratch="$($new.DriveLetter):\scratch.bin"
+    [IO.File]::WriteAllBytes($scratch,[byte[]]::new(4096))
+    Invoke-FixtureRequest $new @{kind='format';value=@{label='DFFormatted';confirmation=("FORMAT DISK "+$d.Number+" PARTITION "+$new.PartitionNumber)}}
+    if((Test-Path -LiteralPath $scratch) -or (Get-Volume -Partition $new).FileSystemLabel -ne 'DFFormatted'){throw 'Format fixture verification failed'}
+    Invoke-FixtureRequest $new @{kind='delete';value=@{confirmation=("DELETE DISK "+$d.Number+" PARTITION "+$new.PartitionNumber)}}
+    if(@(Get-Partition -DiskNumber $d.Number | Where-Object Guid -eq $new.Guid).Count -ne 0){throw 'Delete fixture verification failed'}
+    if((Get-FileHash -LiteralPath $oldFile -Algorithm SHA256).Hash -ne $oldHash){throw 'Original fixture file changed'}
+    Write-Host 'VHD fixture: all six helper operations verified; stale request rejected; original fixture file preserved.'   
 } finally {
     if (Test-Path -LiteralPath $path) {
         try { Dismount-DiskImage -ImagePath $path -ErrorAction Stop | Out-Null } catch { Write-Warning $_ }
@@ -92,5 +114,5 @@ try {
     Remove-Item -LiteralPath $script -ErrorAction SilentlyContinue
 }
 
-# Expected rejection above sets LASTEXITCODE; all assertions passed.
+# All assertions passed, including expected stale-request denial.
 exit 0

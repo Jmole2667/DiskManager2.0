@@ -4,6 +4,8 @@ Formerly MoleDisk. A native Rust Windows storage utility in active development.
 
 ## Install
 
+The installer optionally adds Analyse with DiskForge to Explorer folder and drive menus, without replacing system utilities.
+
 Get the [latest stable Windows x64 installer](https://github.com/Jmole2667/DiskManager2.0/releases/latest).
 The new installer is named `DiskForge-Setup.exe`; the identical legacy-named
 asset `MoleDisk-Setup.exe` remains available so 0.1 installations can migrate
@@ -11,7 +13,7 @@ through their original automatic updater. The per-user install location and
 application ID are retained; no second installation is needed. Builds are
 currently unsigned, so verify the GitHub release and its SHA-256 before installing.
 
-## Current source features (0.7)
+## Current source features (0.8)
 
 - Native Windows disk/volume discovery and proportional partition display.
 - Read-only native batched directory enumeration (FILE_ID_EXTD_DIR_INFO),
@@ -39,7 +41,7 @@ currently unsigned, so verify the GitHub release and its SHA-256 before installi
 - Read-only sequential and random file-level throughput and latency tests.
 
 - Read-only volume cluster allocation heatmap (elevation may be required).
-- Windows Storage provider partition resize, volume label and drive-letter changes, with protected/ambiguous targets blocked and exact identity revalidated after explicit administrator approval.
+- Windows Storage provider partition resize, volume label, drive-letter changes, create-after, format and delete, with protected/ambiguous targets blocked and exact identity revalidated after explicit administrator approval.
 - Separate CI-only disposable VHD validation of provider operations.
 
 - Filename extension filters and explicit non-overwriting CSV report export.
@@ -51,7 +53,7 @@ currently unsigned, so verify the GitHub release and its SHA-256 before installi
 
 ## Important limitations
 
-Scans, health, map and benchmarks are read-only. Partition writes are limited to resize, label, and drive-letter operations on healthy, mounted, unencrypted GPT NTFS data partitions on non-system disks. Create, format, delete, MBR and system disks are not supported. Back up before any change: no guaranteed rollback. No file deletion or raw disk writes.
+Scans, health, map and benchmarks are read-only. Partition writes are limited to healthy, mounted, unencrypted GPT NTFS data partitions on non-system disks. Create-after requires a verified contiguous free extent immediately after a selected data partition; it creates and formats only the newly allocated partition. Format and delete are permanently destructive and require an exact typed phrase plus administrator and helper confirmation. Initializing blank disks, MBR, system disks, partition moving and encrypted volumes are not supported. Back up before any change: no guaranteed rollback. No individual-file cleanup or raw disk sector writes.
 The direct MFT reader is experimental and not the production size scanner.
 Incremental updates currently handle only existing unaliased file data changes on a stable full-volume NTFS index with an accessible journal; namespace changes, journal gaps, unknown IDs and subfolder scans require a full rescan. There is no background service. File throughput tests use the OS cache, not raw or uncached disk benchmarks. Unknown allocation is not fabricated; known allocation counts each valid
 file identity once per scan. Folder-attributed allocation is not reclaimable
