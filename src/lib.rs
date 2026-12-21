@@ -10,3 +10,5 @@ pub mod health;
 pub mod duplicates;
 pub mod journal;
 pub mod mft;
+pub mod cache;
+pub mod readbench;

@@ -231,7 +231,7 @@ pub fn journal_changes(letter:&str,old:crate::journal::Checkpoint,cancel:&std::s
     }
     if cancel.load(Ordering::Relaxed){return Err(io::Error::other("Cancelled"));}
     let after=crate::journal::checkpoint(&ioctl(&d,0x000900f4,&[],128)?)?;
-    if after.id!=live.id||after.first.max(after.lowest_valid)>old.next{return Err(io::Error::other("Journal changed during replay; full scan required"));}
+    if after.id!=live.id||after.next!=live.next||after.first.max(after.lowest_valid)>old.next{return Err(io::Error::other("Journal changed during replay; full scan required"));}
     Ok(records)
 }
 
@@ -296,4 +296,43 @@ pub fn mft_diagnostic(letter:&str,cancel:&std::sync::atomic::AtomicBool)->io::Re
     }
     if left!=0||!partial.is_empty(){return Err(io::Error::other("Incomplete MFT"));}
     summary.elapsed_ms=t.elapsed().as_millis();Ok(summary)
+}
+#[link(name="kernel32")]
+extern "system" {
+    fn GetVolumePathNameW(path:*const u16,volume:*mut u16,len:u32)->i32;
+    fn GetVolumeNameForVolumeMountPointW(mount:*const u16,volume:*mut u16,len:u32)->i32;
+}
+fn volume_for_path(path:&Path)->io::Result<(String,String)>{
+    let w:Vec<_>=path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut mount=vec![0u16;32768];let mut volume=vec![0u16;128];
+    if unsafe{GetVolumePathNameW(w.as_ptr(),mount.as_mut_ptr(),mount.len() as u32)}==0{return Err(io::Error::last_os_error());}
+    if unsafe{GetVolumeNameForVolumeMountPointW(mount.as_ptr(),volume.as_mut_ptr(),volume.len() as u32)}==0{return Err(io::Error::last_os_error());}
+    Ok((from_wide(&mount),from_wide(&volume)))
+}
+pub fn root_seek_penalty(root:&Path)->Option<bool>{
+    let(_,vol)=volume_for_path(root).ok()?;
+    let v=open(vol.trim_end_matches('\\'),0).ok()?;
+    let extents=parse_extents(&ioctl(&v,IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,&[],1024).ok()?).ok()?;
+    if extents.is_empty(){return None;}
+    let mut unknown=false;
+    for e in extents{
+        let disk=open(&format!(r"\\.\PhysicalDrive{}",e.disk),0).ok();
+        let mut req=[0u8;12];req[..4].copy_from_slice(&7u32.to_le_bytes());
+        match disk.and_then(|d|ioctl(&d,IOCTL_STORAGE_QUERY_PROPERTY,&req,64).ok()).and_then(|b|b.get(8).copied()){
+            Some(1)=>return Some(true),Some(0)=>{},_=>unknown=true,
+        }
+    }
+    (!unknown).then_some(false)
+}
+pub fn root_letter(path:&Path)->Option<String>{
+    use std::path::{Component,Prefix};
+    let mut parts=path.components();
+    let drive=match parts.next()? {Component::Prefix(p)=>match p.kind(){Prefix::Disk(d)|Prefix::VerbatimDisk(d)=>d,_=>return None},_=>return None};
+    if !matches!(parts.next(),Some(Component::RootDir))||parts.next().is_some(){return None;}
+    Some(format!("{}:",drive as char))
+}
+pub fn root_journal(root:&Path)->io::Result<(String,crate::journal::Checkpoint)>{
+    let letter=root_letter(root).ok_or_else(||io::Error::other("Journal cache only supports whole drive roots"))?;
+    let(_,id)=volume_for_path(root)?;
+    Ok((id,journal_checkpoint(&letter)?))
 }

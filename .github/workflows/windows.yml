@@ -46,6 +46,26 @@ jobs:
         run: cargo test --release --all-targets
       - name: Build optimised x64 executables
         run: cargo build --release --bins
+      - name: Equal-scope scanner fixture
+        shell: pwsh
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP ("diskforge-fixture-" + [guid]::NewGuid())
+          New-Item -Path $root -ItemType Directory | Out-Null
+          try {
+            $data = [byte[]]::new(2048)
+            for ($d=0; $d -lt 32; $d++) {
+              $folder = Join-Path $root "dir-$d"
+              New-Item -Path $folder -ItemType Directory | Out-Null
+              for ($f=0; $f -lt 64; $f++) { [IO.File]::WriteAllBytes((Join-Path $folder "file-$f.bin"), $data) }
+            }
+            foreach ($engine in @('walk','index','index','walk')) {
+              $csv = & target/release/md-bench.exe $engine $root
+              if ($LASTEXITCODE -ne 0) { throw "Scanner failed: $engine" }
+              $row = $csv | ConvertFrom-Csv
+              if ([long]$row.files -ne 2048 -or [long]$row.logical_bytes -ne 4194304 -or [long]$row.errors -ne 0) { throw "Scanner totals differ: $engine" }
+              Write-Host "$engine : $($csv -join '; ')"
+            }
+          } finally { Remove-Item -LiteralPath $root -Recurse -Force }
       - name: Build installer
         shell: pwsh
         env:
@@ -121,6 +141,6 @@ jobs:
           fi
           (cd dist && sha256sum -c DiskForge-Setup.exe.sha256 && sha256sum -c MoleDisk-Setup.exe.sha256)
           gh release create "$tag" --target "$COMMIT" --title "DiskForge $tag" --draft \
-            --notes "Windows x64 per-user installer. Read-only native scanner, SHA-256 duplicate verification, device health queries and experimental NTFS diagnostic CLI. Unsigned executable." \
+            --notes "Windows x64 per-user installer. Read-only native scanner, optional cached index, conservative NTFS journal replay, SHA-256 duplicate verification, device health, file read benchmark and experimental NTFS diagnostics. Unsigned executable." \
             dist/DiskForge-Setup.exe dist/DiskForge-Setup.exe.sha256 dist/MoleDisk-Setup.exe dist/MoleDisk-Setup.exe.sha256
           gh release edit "$tag" --draft=false --latest

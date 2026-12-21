@@ -2,7 +2,7 @@
 // resize or write a journal. Future incremental size updates must requery the
 // corresponding files/records, validate directory changes and reconcile totals.
 use std::io;
-#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+#[derive(Debug,Clone,Copy,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
 pub struct Checkpoint{pub id:u64,pub first:i64,pub next:i64,pub lowest_valid:i64}
 impl Checkpoint{
     pub fn can_resume(self,live:Self)->bool{

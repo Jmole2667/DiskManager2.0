@@ -11,7 +11,7 @@ through their original automatic updater. The per-user install location and
 application ID are retained; no second installation is needed. Builds are
 currently unsigned, so verify the GitHub release and its SHA-256 before installing.
 
-## Current source features (0.3)
+## Current source features (0.4)
 
 - Native Windows disk/volume discovery and proportional partition display.
 - Read-only native batched directory enumeration (FILE_ID_EXTD_DIR_INFO),
@@ -32,11 +32,17 @@ currently unsigned, so verify the GitHub release and its SHA-256 before installi
   geometry, update sequence fixups and mapping-pair bounds. CLI only; the MFT
   diagnostic counts records, not file sizes. Unsupported cases fail closed.
 
+- Optional, versioned local index snapshots (512 MiB limit) with stale-state
+  warnings, safe journal reconciliation for existing unaliased files, and a
+  full-rescan requirement for unsupported changes.
+- Volume-aware bounded worker pools: rotating, nonrotating and unknown devices.
+- Read-only sequential and random file-level throughput and latency tests.
+
 ## Important limitations
 
 Read-only: no partition modification, file deletion or raw disk writes.
 The direct MFT reader is experimental and not the production size scanner.
-No incremental USN journal size index, partition writes or bandwidth benchmark yet. Unknown allocation is not fabricated; known allocation counts each valid
+Incremental updates currently handle only existing unaliased file data changes on a stable full-volume NTFS index with an accessible journal; namespace changes, journal gaps, unknown IDs and subfolder scans require a full rescan. There is no background service. File throughput tests use the OS cache, not raw or uncached disk benchmarks. Unknown allocation is not fabricated; known allocation counts each valid
 file identity once per scan. Folder-attributed allocation is not reclaimable
 space, and totals exclude skipped/inaccessible entries and filesystem metadata.
 The directory walker records logical bytes only. Live scans are not snapshots.

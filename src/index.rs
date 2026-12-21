@@ -4,6 +4,7 @@
 use rayon::prelude::*;
 use std::{collections::{HashSet,VecDeque},ffi::OsString,fs,io,path::{Path,PathBuf},sync::{Arc,atomic::{AtomicBool,Ordering}},time::Instant};
 use crate::scan::Progress;
+use serde::{Serialize,Deserialize};
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Default)]
 pub enum Engine { #[default] Auto, Walker }
@@ -13,18 +14,19 @@ pub(crate) struct Entry {
     pub name:OsString,pub directory:bool,pub logical:u64,pub allocated:Option<u64>,
     pub id:Option<[u8;16]>,pub reparse:bool,
 }
-#[derive(Debug,Clone,Default)]
+#[derive(Debug,Clone,Default,Serialize,Deserialize)]
 pub struct Item {
     pub name:OsString,pub parent:usize,pub directory:bool,
     pub logical:u64,pub allocated:u64,pub unknown_alloc:u64,pub files:u64,
     pub folders:u64,pub links:u64,pub first:usize,pub end:usize,
     pub id:Option<[u8;16]>,
 }
-#[derive(Debug,Default)]
+#[derive(Debug,Default,Serialize,Deserialize)]
 pub struct Index {
     pub root:PathBuf,pub items:Vec<Item>,pub elapsed_ms:u128,pub cancelled:bool,
     pub error:Option<String>,pub denied:u64,pub skipped:u64,
-    pub native_dirs:u64,pub fallback_dirs:u64,
+    pub native_dirs:u64,pub fallback_dirs:u64,pub worker_count:usize,
+    pub journal:Option<crate::journal::Checkpoint>,pub volume_id:Option<String>,
 }
 impl Index {
     pub fn path(&self,mut id:usize)->PathBuf{
@@ -69,7 +71,7 @@ fn portable(path:&Path,cancel:&AtomicBool)->io::Result<(Vec<Entry>,u64)>{
     }
     Ok((out,errors))
 }
-fn directory(path:&Path,engine:Engine,cancel:&AtomicBool)->io::Result<(Vec<Entry>,u64,bool)>{
+pub(crate) fn directory(path:&Path,engine:Engine,cancel:&AtomicBool)->io::Result<(Vec<Entry>,u64,bool)>{
     #[cfg(windows)] if engine==Engine::Auto {
         match crate::bulk::enumerate(path,cancel) {
             Ok(v)=>return Ok((v,0,true)),
@@ -87,6 +89,16 @@ pub fn build(root:&Path,engine:Engine,p:Arc<Progress>,cancel:Arc<AtomicBool>)->I
     if !meta.is_dir()||is_reparse(&meta){idx.error=Some("Choose a real directory, not a reparse point".into());return idx;}
     let root=match root.canonicalize(){Ok(r)=>r,Err(e)=>{idx.error=Some(e.to_string());return idx;}};
     idx.root=root.clone();
+    #[cfg(windows)] let start_journal=crate::native::root_journal(&root).ok();
+    #[cfg(not(windows))] let start_journal:Option<(String,crate::journal::Checkpoint)>=None;
+    // Keep the I/O worker pool independent of search and UI threads. Avoid
+    // unbounded random seeks on rotating media.
+    #[cfg(windows)] let seek=crate::native::root_seek_penalty(&root);
+    #[cfg(not(windows))] let seek:Option<bool>=None;
+    let cores=std::thread::available_parallelism().map(|x|x.get()).unwrap_or(2);
+    let worker_count=match seek{Some(true)=>cores.min(2),Some(false)=>cores.min(12),None=>cores.min(4)}.max(1);
+    let pool=rayon::ThreadPoolBuilder::new().num_threads(worker_count).build();
+    idx.worker_count=worker_count;
     idx.items.push(Item{name:root.as_os_str().to_owned(),directory:true,..Default::default()});
     let mut seen=HashSet::<[u8;16]>::new();
     let mut queue=VecDeque::from([(0usize,root)]);
@@ -94,7 +106,10 @@ pub fn build(root:&Path,engine:Engine,p:Arc<Progress>,cancel:Arc<AtomicBool>)->I
     while !queue.is_empty() && !cancel.load(Ordering::Relaxed) {
         batch.clear();
         for _ in 0..64 {if let Some(task)=queue.pop_front(){batch.push(task);}else{break;}}
-        let results:Vec<_>=batch.par_iter().map(|(_,path)|directory(path,engine,&cancel)).collect();
+        let results:Vec<_>=match &pool{
+            Ok(pool)=>pool.install(||batch.par_iter().map(|(_,path)|directory(path,engine,&cancel)).collect()),
+            Err(_)=>batch.iter().map(|(_,path)|directory(path,engine,&cancel)).collect(),
+        };
         for ((parent,path),result) in batch.drain(..).zip(results) {
             if cancel.load(Ordering::Relaxed){break;}
             let (entries,errors,native)=match result {
@@ -141,6 +156,14 @@ pub fn build(root:&Path,engine:Engine,p:Arc<Progress>,cancel:Arc<AtomicBool>)->I
         a.unknown_alloc+=unknown;a.files+=files;a.folders+=folders;a.links+=links;
     }
     idx.cancelled=cancel.load(Ordering::Relaxed);idx.elapsed_ms=now.elapsed().as_millis();
+    // Only a complete, stable whole-volume snapshot can be replayed.
+    #[cfg(windows)] if !idx.cancelled && idx.denied==0 && idx.error.is_none() && idx.fallback_dirs==0 {
+        if let (Some((volume,before)),Ok((after_volume,after)))=(start_journal,crate::native::root_journal(&idx.root)){
+            if volume==after_volume && before.id==after.id && before.next==after.next{
+                idx.volume_id=Some(volume);idx.journal=Some(after);
+            }
+        }
+    }
     idx
 }
 #[cfg(test)]

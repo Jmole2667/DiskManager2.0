@@ -1,5 +1,5 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
-use moledisk::{model,scan,index,history,duplicates,health};
+use moledisk::{model,scan,index,history,duplicates,health,cache,readbench};
 #[cfg(windows)] mod updater;
 #[cfg(windows)] use std::time::Instant;
 #[cfg(windows)] use moledisk::native;
@@ -25,6 +25,9 @@ struct App {
     search_term:String,min_mb:String,search_rx:Option<Receiver<Vec<usize>>>,hits:Vec<usize>,
     dup_rx:Option<Receiver<duplicates::Report>>,dup_result:Option<duplicates::Report>,dup_cancel:Arc<AtomicBool>,
     health_rx:Option<Receiver<Vec<health::Health>>>,health_result:Vec<health::Health>,
+    cache_path:Option<PathBuf>,cache_rx:Option<Receiver<Result<(Index,cache::Replay),String>>>,
+    cache_save_rx:Option<Receiver<Result<(),String>>>,cache_status:String,cache_enabled:bool,cached:bool,
+    read_rx:Option<Receiver<Result<readbench::ResultSet,String>>>,read_result:Option<Result<readbench::ResultSet,String>>,
     history:history::History,history_path:Option<PathBuf>,history_status:String,save_history:bool,
     bench_path:String,bench_rx:Option<Receiver<Vec<BenchResult>>>,bench_results:Vec<BenchResult>,bench_cancel:Arc<AtomicBool>,
     #[cfg(windows)] updates:Updates,
@@ -124,12 +127,14 @@ impl App{
             None=>(history::History::default(),"No local data directory".into()),
         };
         let save_history=history_path.as_ref().and_then(|p|p.parent()).is_some_and(|p|!p.join("history.disabled").exists());
+        let cache_path=history::data_dir().map(|p|p.join("index.bin"));
+        let cache_enabled=cache_path.as_ref().and_then(|p|p.parent()).is_some_and(|p|p.join("index.enabled").exists());
         let mut a=Self{tab:Tab::Overview,snapshot:None,inventory_rx:None,scan_path:String::new(),scan_rx:None,scan_result:None,
             progress:Arc::new(Progress::default()),cancel:Arc::new(AtomicBool::new(false)),engine:Engine::Auto,folder:0,child_sort:vec![],
-            search_term:String::new(),min_mb:"0".into(),search_rx:None,hits:vec![],dup_rx:None,dup_result:None,dup_cancel:Arc::new(AtomicBool::new(false)),health_rx:None,health_result:vec![],history,history_path,history_status,save_history,
+            search_term:String::new(),min_mb:"0".into(),search_rx:None,hits:vec![],dup_rx:None,dup_result:None,dup_cancel:Arc::new(AtomicBool::new(false)),health_rx:None,health_result:vec![],cache_path,cache_rx:None,cache_save_rx:None,cache_status:String::new(),cache_enabled,cached:false,read_rx:None,read_result:None,history,history_path,history_status,save_history,
             bench_path:String::new(),bench_rx:None,bench_results:vec![],bench_cancel:Arc::new(AtomicBool::new(false)),
             #[cfg(windows)] updates:Updates::new(),};
-        a.refresh(cc.egui_ctx.clone());a
+        a.refresh(cc.egui_ctx.clone());if a.cache_enabled{a.load_cache(cc.egui_ctx.clone());}a
     }
     fn refresh(&mut self,ctx:egui::Context){
         if self.inventory_rx.is_some(){return;}
@@ -141,8 +146,8 @@ impl App{
         });
     }
     fn start_scan(&mut self,ctx:egui::Context){
-        if self.scan_rx.is_some()||self.bench_rx.is_some()||self.dup_rx.is_some()||self.scan_path.trim().is_empty(){return;}
-        self.scan_result=None;self.dup_result=None;self.hits.clear();self.search_rx=None;self.folder=0;self.child_sort.clear();
+        if self.scan_rx.is_some()||self.bench_rx.is_some()||self.dup_rx.is_some()||self.cache_rx.is_some()||self.read_rx.is_some()||self.scan_path.trim().is_empty(){return;}
+        self.scan_result=None;self.cached=false;self.dup_result=None;self.hits.clear();self.search_rx=None;self.folder=0;self.child_sort.clear();
         self.progress=Arc::new(Progress::default());self.cancel=Arc::new(AtomicBool::new(false));
         let p=self.progress.clone();let cancel=self.cancel.clone();let path=PathBuf::from(self.scan_path.trim());
         let engine=self.engine;let(tx,rx)=mpsc::channel();self.scan_rx=Some(rx);
@@ -164,7 +169,7 @@ impl App{
     }
     fn verify_duplicates(&mut self,ctx:egui::Context){
         let Some(i)=self.scan_result.clone()else{return;};
-        if self.dup_rx.is_some()||self.scan_rx.is_some()||self.bench_rx.is_some(){return;}
+        if self.cached||self.dup_rx.is_some()||self.scan_rx.is_some()||self.bench_rx.is_some()||self.cache_rx.is_some()||self.read_rx.is_some(){return;}
         let min=self.min_mb.parse::<u64>().unwrap_or(1).saturating_mul(1024*1024).max(1);
         self.dup_cancel=Arc::new(AtomicBool::new(false));let cancel=self.dup_cancel.clone();
         let(tx,rx)=mpsc::channel();self.dup_rx=Some(rx);self.dup_result=None;
@@ -181,8 +186,31 @@ impl App{
             let _=tx.send(results);ctx.request_repaint();
         });
     }
+    fn save_cache(&mut self,ctx:egui::Context){
+        if self.cache_save_rx.is_some()||self.cached{return;}
+        let(Some(path),Some(i))=(self.cache_path.clone(),self.scan_result.clone())else{return;};
+        let(tx,rx)=mpsc::channel();self.cache_save_rx=Some(rx);self.cache_status="Saving local index…".into();
+        std::thread::spawn(move||{let r=cache::save(&path,&i).map_err(|e|e.to_string());let _=tx.send(r);ctx.request_repaint();});
+    }
+    fn load_cache(&mut self,ctx:egui::Context){
+        if self.cache_rx.is_some()||self.scan_rx.is_some()||self.dup_rx.is_some()||self.cache_save_rx.is_some()||self.bench_rx.is_some()||self.read_rx.is_some(){return;}
+        let Some(path)=self.cache_path.clone()else{return;};if !path.exists(){self.cache_status="No saved index".into();return;}
+        let(tx,rx)=mpsc::channel();self.cache_rx=Some(rx);self.cache_status="Loading and validating saved index…".into();
+        std::thread::spawn(move||{
+            let r=(||{let mut i=cache::load(&path).map_err(|e|e.to_string())?;
+                let replay=cache::replay(&mut i,&AtomicBool::new(false)).map_err(|e|e.to_string())?;
+                Ok((i,replay))})();
+            let _=tx.send(r);ctx.request_repaint();
+        });
+    }
+    fn read_benchmark(&mut self,ctx:egui::Context){
+        if self.read_rx.is_some()||self.bench_rx.is_some()||self.scan_rx.is_some()||self.dup_rx.is_some()||self.cache_rx.is_some(){return;}
+        self.bench_cancel=Arc::new(AtomicBool::new(false));let cancel=self.bench_cancel.clone();
+        let path=PathBuf::from(self.bench_path.trim());let(tx,rx)=mpsc::channel();self.read_rx=Some(rx);self.read_result=None;
+        std::thread::spawn(move||{let r=readbench::run(&path,1024*1024*1024,&cancel).map_err(|e|e.to_string());let _=tx.send(r);ctx.request_repaint();});
+    }
     fn benchmark(&mut self,ctx:egui::Context){
-        if self.bench_rx.is_some()||self.scan_rx.is_some()||self.dup_rx.is_some()||self.bench_path.trim().is_empty(){return;}
+        if self.bench_rx.is_some()||self.scan_rx.is_some()||self.dup_rx.is_some()||self.read_rx.is_some()||self.cache_rx.is_some()||self.bench_path.trim().is_empty(){return;}
         let path=PathBuf::from(self.bench_path.trim());
         self.bench_cancel=Arc::new(AtomicBool::new(false));let cancel=self.bench_cancel.clone();
         let(tx,rx)=mpsc::channel();self.bench_rx=Some(rx);self.bench_results.clear();
@@ -196,7 +224,7 @@ impl App{
             let _=tx.send(results);ctx.request_repaint();
         });
     }
-    fn poll(&mut self){
+    fn poll(&mut self,ctx:&egui::Context){
         if let Some(rx)=&self.inventory_rx{match rx.try_recv(){
             Ok(s)=>{self.snapshot=Some(s);self.inventory_rx=None;},
             Err(mpsc::TryRecvError::Disconnected)=>{self.inventory_rx=None;self.snapshot=Some(Snapshot{warnings:vec!["Inventory worker ended.".into()],..Default::default()});},
@@ -209,13 +237,35 @@ impl App{
                     if let Some(path)=&self.history_path{if let Err(e)=self.history.save(path){self.history_status=format!("Could not save history: {e}");}}
                 }
                 if self.bench_path.is_empty(){self.bench_path=self.scan_path.clone();}
-                self.scan_result=Some(Arc::new(i));self.scan_rx=None;self.set_folder(0);
+                self.scan_result=Some(Arc::new(i));self.cached=false;self.scan_rx=None;self.set_folder(0);if self.cache_enabled{self.save_cache(ctx.clone());}
             },
             Err(mpsc::TryRecvError::Disconnected)=>{self.scan_rx=None;self.scan_result=Some(Arc::new(Index{error:Some("Scan worker ended.".into()),..Default::default()}));},
             Err(mpsc::TryRecvError::Empty)=>{}
         }}
         if let Some(rx)=&self.search_rx{match rx.try_recv(){
             Ok(v)=>{self.hits=v;self.search_rx=None;},Err(mpsc::TryRecvError::Disconnected)=>{self.search_rx=None;},Err(mpsc::TryRecvError::Empty)=>{}
+        }}
+        if let Some(rx)=&self.cache_rx{match rx.try_recv(){
+            Ok(Ok((i,replay)))=>{
+                self.cached=replay==cache::Replay::FullScanRequired;
+                self.cache_status=match replay{cache::Replay::Unchanged=>"Journal verified: no changes".into(),cache::Replay::Updated(n)=>format!("Journal refreshed {n} files"),cache::Replay::FullScanRequired=>"Saved snapshot (stale): a full rescan is required".into()};
+                self.scan_path=i.root.to_string_lossy().into_owned();self.search_rx=None;self.hits.clear();self.dup_result=None;
+                self.progress=Arc::new(Progress::default());
+                if let Some(root)=i.items.first(){self.progress.files.store(root.files,Ordering::Relaxed);self.progress.bytes.store(root.logical,Ordering::Relaxed);}
+                self.progress.denied.store(i.denied,Ordering::Relaxed);self.progress.skipped.store(i.skipped,Ordering::Relaxed);
+                self.scan_result=Some(Arc::new(i));self.cache_rx=None;self.set_folder(0);
+                if !self.cached && self.cache_enabled{self.save_cache(ctx.clone());}
+            },
+            Ok(Err(e))=>{self.cache_status=format!("Cache unavailable: {e}");self.cache_rx=None;},
+            Err(mpsc::TryRecvError::Disconnected)=>{self.cache_status="Cache worker ended".into();self.cache_rx=None;},Err(mpsc::TryRecvError::Empty)=>{}
+        }}
+        if let Some(rx)=&self.cache_save_rx{match rx.try_recv(){
+            Ok(Ok(()))=>{self.cache_status="Local index saved".into();self.cache_save_rx=None;},
+            Ok(Err(e))=>{self.cache_status=format!("Cache save failed: {e}");self.cache_save_rx=None;},
+            Err(mpsc::TryRecvError::Disconnected)=>{self.cache_save_rx=None;},Err(mpsc::TryRecvError::Empty)=>{}
+        }}
+        if let Some(rx)=&self.read_rx{match rx.try_recv(){
+            Ok(r)=>{self.read_result=Some(r);self.read_rx=None;},Err(mpsc::TryRecvError::Disconnected)=>{self.read_rx=None;},Err(mpsc::TryRecvError::Empty)=>{}
         }}
         if let Some(rx)=&self.dup_rx{match rx.try_recv(){
             Ok(r)=>{self.dup_result=Some(r);self.dup_rx=None;},Err(mpsc::TryRecvError::Disconnected)=>{self.dup_rx=None;},Err(mpsc::TryRecvError::Empty)=>{}
@@ -265,6 +315,8 @@ impl App{
             else if ui.add_enabled(self.bench_rx.is_none(),egui::Button::new("Scan")).clicked(){self.start_scan(ctx.clone());}
         });
         ui.label(RichText::new(self.engine.label()).color(MUTED));
+        if self.cached{ui.colored_label(Color32::LIGHT_YELLOW,"Saved snapshot — not verified against current disk; rescan to refresh.");}
+        if !self.cache_status.is_empty(){ui.label(RichText::new(&self.cache_status).color(MUTED).small());}
         let p=&self.progress;
         ui.horizontal_wrapped(|ui|{stat(ui,"Files",p.files.load(Ordering::Relaxed).to_string());stat(ui,"Logical bytes",gib(p.bytes.load(Ordering::Relaxed)));stat(ui,"Errors",p.denied.load(Ordering::Relaxed).to_string());stat(ui,"Reparse skips",p.skipped.load(Ordering::Relaxed).to_string());});
         if self.scan_rx.is_some(){ui.spinner();ui.label("Scanning directories in the background…");}
@@ -272,7 +324,7 @@ impl App{
         if let Some(e)=&i.error{ui.colored_label(Color32::LIGHT_RED,e);return;}
         let Some(root)=i.items.first()else{return;};
         ui.horizontal_wrapped(|ui|{
-            ui.label(format!("{} ms  ·  {} native / {} fallback directories",i.elapsed_ms,i.native_dirs,i.fallback_dirs));
+            ui.label(format!("{} ms  ·  {} native / {} fallback directories  ·  {} I/O workers",i.elapsed_ms,i.native_dirs,i.fallback_dirs,i.worker_count));
             if i.cancelled||i.denied>0||i.skipped>0{ui.colored_label(Color32::LIGHT_YELLOW,"Partial coverage");}
             if root.unknown_alloc>0{ui.label(format!("{} files: allocation unknown",root.unknown_alloc));}
         });
@@ -302,7 +354,7 @@ impl App{
         if let Some(id)=next{self.set_folder(id);}
     }
     fn search_ui(&mut self,ui:&mut egui::Ui,ctx:&egui::Context){
-        ui.heading("File search");ui.label("Search filenames in your most recent index, or verify equal-size files with SHA-256.");
+        ui.heading("File search");if self.cached{ui.colored_label(Color32::LIGHT_YELLOW,"Saved snapshot — rescan before verifying duplicates.");}ui.label("Search filenames in your most recent index, or verify equal-size files with SHA-256.");
         ui.horizontal(|ui|{
             ui.add(egui::TextEdit::singleline(&mut self.search_term).hint_text("Name contains…").desired_width(260.0));
             ui.label("Min MiB");ui.add(egui::TextEdit::singleline(&mut self.min_mb).desired_width(64.0));
@@ -310,7 +362,7 @@ impl App{
         });
         ui.horizontal(|ui|{
             if self.dup_rx.is_some(){ui.spinner();if ui.button("Cancel duplicate scan").clicked(){self.dup_cancel.store(true,Ordering::Relaxed);}}
-            else if ui.add_enabled(self.scan_result.is_some()&&self.bench_rx.is_none(),egui::Button::new("Verify duplicates")).clicked(){self.verify_duplicates(ctx.clone());}
+            else if ui.add_enabled(self.scan_result.is_some()&&!self.cached&&self.bench_rx.is_none()&&self.read_rx.is_none()&&self.cache_rx.is_none(),egui::Button::new("Verify duplicates")).clicked(){self.verify_duplicates(ctx.clone());}
             if self.dup_result.is_some() && ui.button("Clear duplicates").clicked(){self.dup_result=None;}
         });
         if self.search_rx.is_some(){ui.spinner();}
@@ -361,13 +413,21 @@ impl App{
         ui.horizontal(|ui|{
             ui.add(egui::TextEdit::singleline(&mut self.bench_path).hint_text("Folder to benchmark").desired_width(360.0));
             if self.bench_rx.is_some(){if ui.button("Cancel").clicked(){self.bench_cancel.store(true,Ordering::Relaxed);}}
-            else if ui.add_enabled(self.scan_rx.is_none(),egui::Button::new("Run comparison")).clicked(){self.benchmark(ctx.clone());}
+            else if ui.add_enabled(self.scan_rx.is_none()&&self.dup_rx.is_none()&&self.read_rx.is_none()&&self.cache_rx.is_none(),egui::Button::new("Run comparison")).clicked(){self.benchmark(ctx.clone());}
         });
         if self.bench_rx.is_some(){ui.spinner();ui.label("Benchmark running…");}
         for b in &self.bench_results{card(ui,|ui|{
             ui.heading(b.method);ui.horizontal_wrapped(|ui|{stat(ui,"Elapsed",format!("{} ms",b.ms));stat(ui,"Files",b.files.to_string());stat(ui,"Logical size",gib(b.bytes));stat(ui,"Errors",b.errors.to_string());});
         });}
-        ui.label(RichText::new("This is a metadata-scan benchmark, not a sequential disk bandwidth test. Compare equal file counts, sizes and permissions.").color(MUTED));
+        ui.label(RichText::new("Compare equal file counts, sizes and permissions. The second pass may be cached.").color(MUTED));
+        ui.separator();ui.heading("Read-only file throughput");
+        ui.label("Enter an existing file (ideally large) above. Tests up to 1 GiB sequential and 1,024 random 4 KiB reads. OS caching affects results.");
+        if self.read_rx.is_some(){ui.spinner();if ui.button("Cancel read test").clicked(){self.bench_cancel.store(true,Ordering::Relaxed);}}
+        else if ui.add_enabled(self.bench_rx.is_none()&&self.scan_rx.is_none()&&self.dup_rx.is_none(),egui::Button::new("Run file read test")).clicked(){self.read_benchmark(ctx.clone());}
+        if let Some(result)=&self.read_result{match result{
+            Ok(r)=>card(ui,|ui|{ui.horizontal_wrapped(|ui|{stat(ui,"Sequential",format!("{:.1} MiB/s",r.sequential_mib_s));stat(ui,"Random",format!("{:.0} IOPS",r.random_iops));stat(ui,"Avg latency",format!("{:.3} ms",r.avg_ms));stat(ui,"P95 latency",format!("{:.3} ms",r.p95_ms));});}),
+            Err(e)=>{ui.colored_label(Color32::LIGHT_YELLOW,e);}
+        }}
     }
     fn health_ui(&mut self,ui:&mut egui::Ui,ctx:&egui::Context){
         ui.horizontal(|ui|{
@@ -421,8 +481,26 @@ impl App{
             if !self.history_status.is_empty(){ui.colored_label(Color32::LIGHT_YELLOW,&self.history_status);}
         });
         card(ui,|ui|{
+            ui.heading("Local index cache");ui.label("Optional: saves filenames and directory metadata on this PC only, up to 512 MiB. Unverified snapshots are marked stale.");
+            let mut enabled=self.cache_enabled;
+            if ui.checkbox(&mut enabled,"Save index and restore on startup").changed(){
+                if let Some(dir)=self.cache_path.as_ref().and_then(|p|p.parent()){
+                    let flag=dir.join("index.enabled");
+                    let r=if enabled{std::fs::create_dir_all(dir).and_then(|_|std::fs::write(&flag,b"enabled"))}
+                    else{match std::fs::remove_file(&flag){Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(()),r=>r}};
+                    match r{Ok(())=>{self.cache_enabled=enabled;if enabled{self.save_cache(ctx.clone());}},Err(e)=>self.cache_status=e.to_string()}
+                }
+            }
+            ui.horizontal(|ui|{
+                if ui.add_enabled(self.scan_result.is_some()&&!self.cached&&self.cache_save_rx.is_none(),egui::Button::new("Save current index")).clicked(){self.save_cache(ctx.clone());}
+                if ui.add_enabled(self.cache_rx.is_none()&&self.scan_rx.is_none()&&self.dup_rx.is_none(),egui::Button::new("Restore / reconcile")).clicked(){self.load_cache(ctx.clone());}
+                if ui.add_enabled(self.cache_save_rx.is_none()&&self.cache_rx.is_none(),egui::Button::new("Clear index cache")).clicked(){if let Some(p)=&self.cache_path{match std::fs::remove_file(p){Ok(())=>self.cache_status="Index cleared".into(),Err(e) if e.kind()==std::io::ErrorKind::NotFound=>self.cache_status="No saved index".into(),Err(e)=>self.cache_status=e.to_string()}}}
+            });
+            ui.label(&self.cache_status);
+        });
+        card(ui,|ui|{
             ui.heading("Updates");ui.label(concat!("DiskForge ",env!("CARGO_PKG_VERSION")));
-            #[cfg(windows)] self.updates.ui(ui,ctx,self.scan_rx.is_none()&&self.bench_rx.is_none()&&self.dup_rx.is_none()&&self.health_rx.is_none());
+            #[cfg(windows)] self.updates.ui(ui,ctx,self.scan_rx.is_none()&&self.bench_rx.is_none()&&self.dup_rx.is_none()&&self.health_rx.is_none()&&self.cache_rx.is_none()&&self.cache_save_rx.is_none()&&self.read_rx.is_none());
             ui.hyperlink_to("GitHub repository","https://github.com/Jmole2667/DiskManager2.0");
             ui.label(RichText::new("Read-only build. No partition writes, file deletion, or telemetry.").color(MUTED));
         });
@@ -488,9 +566,9 @@ fn treemap(ui:&mut egui::Ui,idx:&Index,children:&[usize])->Option<usize>{
 }
 impl eframe::App for App{
     fn update(&mut self,ctx:&egui::Context,_frame:&mut eframe::Frame){
-        self.poll();
-        #[cfg(windows)] self.updates.tick(ctx,self.inventory_rx.is_none()&&self.scan_rx.is_none()&&self.scan_result.is_none()&&self.bench_rx.is_none()&&self.dup_rx.is_none()&&self.health_rx.is_none());
-        if self.inventory_rx.is_some()||self.scan_rx.is_some()||self.search_rx.is_some()||self.bench_rx.is_some()||self.dup_rx.is_some()||self.health_rx.is_some(){ctx.request_repaint_after(Duration::from_millis(150));}
+        self.poll(ctx);
+        #[cfg(windows)] self.updates.tick(ctx,self.inventory_rx.is_none()&&self.scan_rx.is_none()&&(self.scan_result.is_none()||self.cached||(self.cache_enabled&&self.cache_status=="Local index saved"))&&self.bench_rx.is_none()&&self.dup_rx.is_none()&&self.health_rx.is_none()&&self.cache_rx.is_none()&&self.cache_save_rx.is_none()&&self.read_rx.is_none());
+        if self.inventory_rx.is_some()||self.scan_rx.is_some()||self.search_rx.is_some()||self.bench_rx.is_some()||self.dup_rx.is_some()||self.health_rx.is_some()||self.cache_rx.is_some()||self.cache_save_rx.is_some()||self.read_rx.is_some(){ctx.request_repaint_after(Duration::from_millis(150));}
         egui::SidePanel::left("navigation").exact_width(183.0).resizable(false).frame(egui::Frame::new().fill(PANEL).inner_margin(12)).show(ctx,|ui|{
             ui.add_space(8.0);ui.label(RichText::new("DiskForge").size(24.0).strong().color(ACCENT));ui.add_space(16.0);
             for(tab,label)in[(Tab::Overview,"Overview"),(Tab::Disks,"Disks & partitions"),(Tab::Space,"Space analyser"),(Tab::Search,"File search"),(Tab::History,"Storage history"),(Tab::Health,"Drive health"),(Tab::Bench,"Benchmarks"),(Tab::Settings,"Settings")]{
