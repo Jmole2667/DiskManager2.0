@@ -11,6 +11,22 @@ fn main(){
             for d in i.disks{if let Some(e)=d.error{eprintln!("Disk {}: {}",d.number,e);}}
         }
         #[cfg(not(windows))] eprintln!("Inventory requires Windows.");
+    }else if args.first().and_then(|a|a.to_str())==Some("mft")&&args.len()==2{
+        #[cfg(windows)] match moledisk::native::mft_diagnostic(&args[1].to_string_lossy(),&AtomicBool::new(false)){
+            Ok(m)=>{println!("records,files,directories,extensions,invalid,bytes_read,elapsed_ms");println!("{},{},{},{},{},{},{}",m.records,m.active_files,m.active_directories,m.extension_records,m.invalid_records,m.bytes_read,m.elapsed_ms);}
+            Err(e)=>{eprintln!("MFT diagnostic unavailable: {e}");std::process::exit(1);}
+        }
+        #[cfg(not(windows))] eprintln!("MFT requires Windows");
+    }else if args.first().and_then(|a|a.to_str())==Some("journal")&&args.len()==2{
+        #[cfg(windows)] {
+            let letter=args[1].to_string_lossy();
+            let start=std::time::Instant::now();
+            match (moledisk::native::journal_checkpoint(&letter),moledisk::native::journal_enumerate(&letter,&AtomicBool::new(false))){
+                (Ok(c),Ok((count,batches)))=>println!("journal,{},{},{},{},{}",start.elapsed().as_millis(),count,batches,c.id,c.next),
+                (Err(e),_)|(_,Err(e))=>{eprintln!("Journal unavailable: {e}");std::process::exit(1);}
+            }
+        }
+        #[cfg(not(windows))] eprintln!("Journal requires elevated Windows NTFS volume access");
     }else if matches!(args.first().and_then(|a|a.to_str()),Some("index"|"walk"))&&args.len()==2{
         use moledisk::index::{build,Engine};
         let engine=if args[0]=="walk"{Engine::Walker}else{Engine::Auto};
@@ -26,5 +42,5 @@ fn main(){
         if let Some(error)=r.root_error{eprintln!("{error}");std::process::exit(1);}
         println!("operation,elapsed_ms,files,logical_bytes,errors,skipped");
         println!("scan,{},{},{},{},{}",r.elapsed_ms,p.files.load(Ordering::Relaxed),p.bytes.load(Ordering::Relaxed),p.denied.load(Ordering::Relaxed),p.skipped.load(Ordering::Relaxed));
-    }else{eprintln!("Usage: md-bench inventory | md-bench scan <directory> | md-bench index <directory> | md-bench walk <directory>");std::process::exit(2);}
+    }else{eprintln!("Usage: md-bench inventory | md-bench scan <directory> | md-bench index <directory> | md-bench walk <directory> | md-bench journal C: | md-bench mft C:");std::process::exit(2);}
 }

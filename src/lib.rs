@@ -6,3 +6,7 @@ pub mod index;
 #[cfg(windows)]
 mod bulk;
 pub mod history;
+pub mod health;
+pub mod duplicates;
+pub mod journal;
+pub mod mft;

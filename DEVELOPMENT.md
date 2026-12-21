@@ -8,7 +8,7 @@ disk for destructive tests.
 |---|---|---|
 | 0.1 | Read-only baseline, release pipeline, verified-download updater | CI tests, installer smoke |
 | 0.2 | Rebrand, batched directory engine, tree index, search, treemap, history and scan comparison | Parser bounds, nested totals, native hardlinks, history roundtrip, real Windows installer |
-| 0.3 | Read-only NTFS MFT/USN foundation, reference/version validation, health and verified duplicates | Independent fixtures, synthetic/corrupt records, no raw device writes |
+| 0.3 | Implemented source: experimental read-only direct MFT/USN diagnostics, parser validation, health and verified duplicates | Independent fixtures, synthetic/corrupt records, no raw device writes |
 | 0.4 | Local persisted index, journal gap detection, incremental totals, cache controls | Reconciliation testing, invalidation, privacy |
 | 0.5 | Adaptive physical-device-aware I/O, memory and benchmark optimisations | Cold/warm equal-scope comparisons, ETW profiling |
 | 0.6 | Storage growth, physical allocation map, richer health, disk bandwidth benchmark | Supported/unsupported reporting |

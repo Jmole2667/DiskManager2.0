@@ -11,7 +11,7 @@ through their original automatic updater. The per-user install location and
 application ID are retained; no second installation is needed. Builds are
 currently unsigned, so verify the GitHub release and its SHA-256 before installing.
 
-## Current source features (0.2)
+## Current source features (0.3)
 
 - Native Windows disk/volume discovery and proportional partition display.
 - Read-only native batched directory enumeration (FILE_ID_EXTD_DIR_INFO),
@@ -25,13 +25,18 @@ currently unsigned, so verify the GitHub release and its SHA-256 before installi
 - Read-only scan-engine comparison. These comparisons may be affected by the
   filesystem cache and are not evidence of world-leading performance.
 - Installer, automatic stable updates and local settings.
+- User-initiated full-file SHA-256 duplicate verification (no deletion).
+- Read-only NVMe SMART log, device temperature and failure prediction queries.
+- Experimental elevated NTFS diagnostics: USN journal checkpoint/enumeration,
+  checked V2/V3 record parsing and direct MFT extent reading with validated
+  geometry, update sequence fixups and mapping-pair bounds. CLI only; the MFT
+  diagnostic counts records, not file sizes. Unsupported cases fail closed.
 
 ## Important limitations
 
 Read-only: no partition modification, file deletion or raw disk writes.
-No direct MFT reader, incremental USN journal index, true disk read-write
-bandwidth benchmark, verified duplicate-content finder or SMART health reader
-yet. Unknown allocation is not fabricated; known allocation counts each valid
+The direct MFT reader is experimental and not the production size scanner.
+No incremental USN journal size index, partition writes or bandwidth benchmark yet. Unknown allocation is not fabricated; known allocation counts each valid
 file identity once per scan. Folder-attributed allocation is not reclaimable
 space, and totals exclude skipped/inaccessible entries and filesystem metadata.
 The directory walker records logical bytes only. Live scans are not snapshots.
@@ -58,6 +63,9 @@ cargo build --release --bins
 .\target\release\md-bench.exe index "C:\Users"
 .\target\release\md-bench.exe walk "C:\Users"
 .\target\release\md-bench.exe scan "C:\Users"
+# Only in an elevated shell, read-only NTFS diagnostics:
+.\target\release\md-bench.exe journal C:
+.\target\release\md-bench.exe mft C:
 ```
 
 GitHub Actions tests on Windows, builds release executables and Inno Setup

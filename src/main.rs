@@ -1,5 +1,5 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
-use moledisk::{model,scan,index,history};
+use moledisk::{model,scan,index,history,duplicates,health};
 #[cfg(windows)] mod updater;
 #[cfg(windows)] use std::time::Instant;
 #[cfg(windows)] use moledisk::native;
@@ -23,6 +23,8 @@ struct App {
     scan_path:String,scan_rx:Option<Receiver<Index>>,scan_result:Option<Arc<Index>>,
     progress:Arc<Progress>,cancel:Arc<AtomicBool>,engine:Engine,folder:usize,child_sort:Vec<usize>,
     search_term:String,min_mb:String,search_rx:Option<Receiver<Vec<usize>>>,hits:Vec<usize>,
+    dup_rx:Option<Receiver<duplicates::Report>>,dup_result:Option<duplicates::Report>,dup_cancel:Arc<AtomicBool>,
+    health_rx:Option<Receiver<Vec<health::Health>>>,health_result:Vec<health::Health>,
     history:history::History,history_path:Option<PathBuf>,history_status:String,save_history:bool,
     bench_path:String,bench_rx:Option<Receiver<Vec<BenchResult>>>,bench_results:Vec<BenchResult>,bench_cancel:Arc<AtomicBool>,
     #[cfg(windows)] updates:Updates,
@@ -124,7 +126,7 @@ impl App{
         let save_history=history_path.as_ref().and_then(|p|p.parent()).is_some_and(|p|!p.join("history.disabled").exists());
         let mut a=Self{tab:Tab::Overview,snapshot:None,inventory_rx:None,scan_path:String::new(),scan_rx:None,scan_result:None,
             progress:Arc::new(Progress::default()),cancel:Arc::new(AtomicBool::new(false)),engine:Engine::Auto,folder:0,child_sort:vec![],
-            search_term:String::new(),min_mb:"0".into(),search_rx:None,hits:vec![],history,history_path,history_status,save_history,
+            search_term:String::new(),min_mb:"0".into(),search_rx:None,hits:vec![],dup_rx:None,dup_result:None,dup_cancel:Arc::new(AtomicBool::new(false)),health_rx:None,health_result:vec![],history,history_path,history_status,save_history,
             bench_path:String::new(),bench_rx:None,bench_results:vec![],bench_cancel:Arc::new(AtomicBool::new(false)),
             #[cfg(windows)] updates:Updates::new(),};
         a.refresh(cc.egui_ctx.clone());a
@@ -139,8 +141,8 @@ impl App{
         });
     }
     fn start_scan(&mut self,ctx:egui::Context){
-        if self.scan_rx.is_some()||self.bench_rx.is_some()||self.scan_path.trim().is_empty(){return;}
-        self.scan_result=None;self.hits.clear();self.search_rx=None;self.folder=0;self.child_sort.clear();
+        if self.scan_rx.is_some()||self.bench_rx.is_some()||self.dup_rx.is_some()||self.scan_path.trim().is_empty(){return;}
+        self.scan_result=None;self.dup_result=None;self.hits.clear();self.search_rx=None;self.folder=0;self.child_sort.clear();
         self.progress=Arc::new(Progress::default());self.cancel=Arc::new(AtomicBool::new(false));
         let p=self.progress.clone();let cancel=self.cancel.clone();let path=PathBuf::from(self.scan_path.trim());
         let engine=self.engine;let(tx,rx)=mpsc::channel();self.scan_rx=Some(rx);
@@ -160,8 +162,27 @@ impl App{
         let(tx,rx)=mpsc::channel();self.search_rx=Some(rx);self.hits.clear();
         std::thread::spawn(move||{let found=i.search(&query,min,100_000);let _=tx.send(found);ctx.request_repaint();});
     }
+    fn verify_duplicates(&mut self,ctx:egui::Context){
+        let Some(i)=self.scan_result.clone()else{return;};
+        if self.dup_rx.is_some()||self.scan_rx.is_some()||self.bench_rx.is_some(){return;}
+        let min=self.min_mb.parse::<u64>().unwrap_or(1).saturating_mul(1024*1024).max(1);
+        self.dup_cancel=Arc::new(AtomicBool::new(false));let cancel=self.dup_cancel.clone();
+        let(tx,rx)=mpsc::channel();self.dup_rx=Some(rx);self.dup_result=None;
+        std::thread::spawn(move||{let v=duplicates::verify(&i,min,&cancel);let _=tx.send(v);ctx.request_repaint();});
+    }
+    fn refresh_health(&mut self,ctx:egui::Context){
+        if self.health_rx.is_some(){return;}
+        let Some(snapshot)=&self.snapshot else{return;};
+        let numbers:Vec<_>=snapshot.disks.iter().map(|d|d.number).collect();
+        let(tx,rx)=mpsc::channel();self.health_rx=Some(rx);
+        std::thread::spawn(move||{
+            #[cfg(windows)] let results:Vec<_>={use rayon::prelude::*;numbers.into_par_iter().map(native::health).collect()};
+            #[cfg(not(windows))] let results:Vec<health::Health>=numbers.into_iter().map(|number|health::Health{number,error:Some("Windows required".into()),..Default::default()}).collect();
+            let _=tx.send(results);ctx.request_repaint();
+        });
+    }
     fn benchmark(&mut self,ctx:egui::Context){
-        if self.bench_rx.is_some()||self.scan_rx.is_some()||self.bench_path.trim().is_empty(){return;}
+        if self.bench_rx.is_some()||self.scan_rx.is_some()||self.dup_rx.is_some()||self.bench_path.trim().is_empty(){return;}
         let path=PathBuf::from(self.bench_path.trim());
         self.bench_cancel=Arc::new(AtomicBool::new(false));let cancel=self.bench_cancel.clone();
         let(tx,rx)=mpsc::channel();self.bench_rx=Some(rx);self.bench_results.clear();
@@ -195,6 +216,12 @@ impl App{
         }}
         if let Some(rx)=&self.search_rx{match rx.try_recv(){
             Ok(v)=>{self.hits=v;self.search_rx=None;},Err(mpsc::TryRecvError::Disconnected)=>{self.search_rx=None;},Err(mpsc::TryRecvError::Empty)=>{}
+        }}
+        if let Some(rx)=&self.dup_rx{match rx.try_recv(){
+            Ok(r)=>{self.dup_result=Some(r);self.dup_rx=None;},Err(mpsc::TryRecvError::Disconnected)=>{self.dup_rx=None;},Err(mpsc::TryRecvError::Empty)=>{}
+        }}
+        if let Some(rx)=&self.health_rx{match rx.try_recv(){
+            Ok(r)=>{self.health_result=r;self.health_rx=None;},Err(mpsc::TryRecvError::Disconnected)=>{self.health_rx=None;},Err(mpsc::TryRecvError::Empty)=>{}
         }}
         if let Some(rx)=&self.bench_rx{match rx.try_recv(){
             Ok(v)=>{self.bench_results=v;self.bench_rx=None;},Err(mpsc::TryRecvError::Disconnected)=>{self.bench_rx=None;},Err(mpsc::TryRecvError::Empty)=>{}
@@ -275,14 +302,28 @@ impl App{
         if let Some(id)=next{self.set_folder(id);}
     }
     fn search_ui(&mut self,ui:&mut egui::Ui,ctx:&egui::Context){
-        ui.heading("File search");ui.label("Search filenames in your most recent index; results are ordered by logical size.");
+        ui.heading("File search");ui.label("Search filenames in your most recent index, or verify equal-size files with SHA-256.");
         ui.horizontal(|ui|{
             ui.add(egui::TextEdit::singleline(&mut self.search_term).hint_text("Name contains…").desired_width(260.0));
             ui.label("Min MiB");ui.add(egui::TextEdit::singleline(&mut self.min_mb).desired_width(64.0));
             if ui.add_enabled(self.search_rx.is_none()&&self.scan_result.is_some(),egui::Button::new("Search / largest")).clicked(){self.search(ctx.clone());}
         });
+        ui.horizontal(|ui|{
+            if self.dup_rx.is_some(){ui.spinner();if ui.button("Cancel duplicate scan").clicked(){self.dup_cancel.store(true,Ordering::Relaxed);}}
+            else if ui.add_enabled(self.scan_result.is_some()&&self.bench_rx.is_none(),egui::Button::new("Verify duplicates")).clicked(){self.verify_duplicates(ctx.clone());}
+            if self.dup_result.is_some() && ui.button("Clear duplicates").clicked(){self.dup_result=None;}
+        });
         if self.search_rx.is_some(){ui.spinner();}
         let Some(i)=&self.scan_result else{ui.label("Scan a drive or folder first.");return;};
+        if let Some(report)=&self.dup_result{
+            ui.label(format!("{} SHA-256 matched groups · {} files checked · {} skipped{}",report.groups.len(),report.checked,report.skipped,if report.cancelled{" (cancelled)"}else{""}));
+            ui.label(RichText::new("No deletion is performed. Unknown file identities may include hardlinks. Results describe files at scan time.").color(MUTED));
+            egui::ScrollArea::vertical().show(ui,|ui|{for group in report.groups.iter().take(500){ui.collapsing(format!("{} · {} matching files",gib(group.bytes),group.items.len()),|ui|{
+                for id in &group.items{ui.label(i.path(*id).to_string_lossy());}
+                ui.monospace(group.digest.iter().map(|b|format!("{b:02x}")).collect::<String>());
+            });}});
+            return;
+        }
         ui.label(format!("{} results (up to 100,000 largest matches)",self.hits.len()));
         egui::ScrollArea::vertical().show_rows(ui,46.0,self.hits.len(),|ui,range|{
             for k in range{
@@ -328,6 +369,34 @@ impl App{
         });}
         ui.label(RichText::new("This is a metadata-scan benchmark, not a sequential disk bandwidth test. Compare equal file counts, sizes and permissions.").color(MUTED));
     }
+    fn health_ui(&mut self,ui:&mut egui::Ui,ctx:&egui::Context){
+        ui.horizontal(|ui|{
+            ui.heading("Drive health");
+            if ui.add_enabled(self.health_rx.is_none()&&self.snapshot.is_some(),egui::Button::new("Query drive health")).clicked(){self.refresh_health(ctx.clone());}
+            if self.health_rx.is_some(){ui.spinner();}
+        });
+        ui.label("Reported firmware values only; unsupported readings are unknown, not healthy. No SMART settings are changed.");
+        if self.health_result.is_empty(){ui.label("Query health to retrieve available telemetry.");}
+        for h in &self.health_result{card(ui,|ui|{
+            let name=self.snapshot.as_ref().and_then(|s|s.disks.iter().find(|d|d.number==h.number)).map(|d|d.model.as_str()).unwrap_or("Physical drive");
+            ui.heading(format!("Disk {} · {}",h.number,name));
+            if let Some(e)=&h.error{ui.colored_label(Color32::LIGHT_YELLOW,e);}
+            ui.horizontal_wrapped(|ui|{
+                stat(ui,"Temperature",h.temperature.map(|x|format!("{x} °C")).unwrap_or("Unknown".into()));
+                stat(ui,"Endurance used",h.percent_used.map(|x|format!("{x}%")).unwrap_or("Unknown".into()));
+                stat(ui,"Spare",h.spare.map(|x|format!("{x}%")).unwrap_or("Unknown".into()));
+                stat(ui,"Power-on hours",h.power_hours.map(|x|x.to_string()).unwrap_or("Unknown".into()));
+                stat(ui,"Media errors",h.media_errors.map(|x|x.to_string()).unwrap_or("Unknown".into()));
+            });
+            match(h.critical_warning,h.predicted_failure){
+                (Some(0),_)=>{ui.label("NVMe critical warning bits: none reported");},
+                (Some(w),_)=>{ui.colored_label(Color32::LIGHT_RED,format!("NVMe critical warning bits: 0x{w:02x}"));},
+                (None,Some(true))=>{ui.colored_label(Color32::LIGHT_RED,"Device reports predicted failure");},
+                (None,Some(false))=>{ui.label("No predicted failure reported");},
+                _=>{ui.label("Failure prediction unknown");}
+            }
+        });}
+    }
     fn settings(&mut self,ui:&mut egui::Ui,ctx:&egui::Context){
         ui.heading("Settings");
         card(ui,|ui|{
@@ -353,7 +422,7 @@ impl App{
         });
         card(ui,|ui|{
             ui.heading("Updates");ui.label(concat!("DiskForge ",env!("CARGO_PKG_VERSION")));
-            #[cfg(windows)] self.updates.ui(ui,ctx,self.scan_rx.is_none()&&self.bench_rx.is_none());
+            #[cfg(windows)] self.updates.ui(ui,ctx,self.scan_rx.is_none()&&self.bench_rx.is_none()&&self.dup_rx.is_none()&&self.health_rx.is_none());
             ui.hyperlink_to("GitHub repository","https://github.com/Jmole2667/DiskManager2.0");
             ui.label(RichText::new("Read-only build. No partition writes, file deletion, or telemetry.").color(MUTED));
         });
@@ -420,8 +489,8 @@ fn treemap(ui:&mut egui::Ui,idx:&Index,children:&[usize])->Option<usize>{
 impl eframe::App for App{
     fn update(&mut self,ctx:&egui::Context,_frame:&mut eframe::Frame){
         self.poll();
-        #[cfg(windows)] self.updates.tick(ctx,self.inventory_rx.is_none()&&self.scan_rx.is_none()&&self.scan_result.is_none()&&self.bench_rx.is_none());
-        if self.inventory_rx.is_some()||self.scan_rx.is_some()||self.search_rx.is_some()||self.bench_rx.is_some(){ctx.request_repaint_after(Duration::from_millis(150));}
+        #[cfg(windows)] self.updates.tick(ctx,self.inventory_rx.is_none()&&self.scan_rx.is_none()&&self.scan_result.is_none()&&self.bench_rx.is_none()&&self.dup_rx.is_none()&&self.health_rx.is_none());
+        if self.inventory_rx.is_some()||self.scan_rx.is_some()||self.search_rx.is_some()||self.bench_rx.is_some()||self.dup_rx.is_some()||self.health_rx.is_some(){ctx.request_repaint_after(Duration::from_millis(150));}
         egui::SidePanel::left("navigation").exact_width(183.0).resizable(false).frame(egui::Frame::new().fill(PANEL).inner_margin(12)).show(ctx,|ui|{
             ui.add_space(8.0);ui.label(RichText::new("DiskForge").size(24.0).strong().color(ACCENT));ui.add_space(16.0);
             for(tab,label)in[(Tab::Overview,"Overview"),(Tab::Disks,"Disks & partitions"),(Tab::Space,"Space analyser"),(Tab::Search,"File search"),(Tab::History,"Storage history"),(Tab::Health,"Drive health"),(Tab::Bench,"Benchmarks"),(Tab::Settings,"Settings")]{
@@ -432,7 +501,7 @@ impl eframe::App for App{
         egui::CentralPanel::default().show(ctx,|ui|match self.tab{
             Tab::Overview|Tab::Disks=>self.disks(ui,ctx),Tab::Space=>self.space(ui,ctx),Tab::Search=>self.search_ui(ui,ctx),
             Tab::History=>self.history_ui(ui),Tab::Bench=>self.bench_ui(ui,ctx),Tab::Settings=>self.settings(ui,ctx),
-            Tab::Health=>{ui.heading("Drive health");ui.label("Health telemetry is not available in this build. No health values are inferred from inventory.");if let Some(s)=&self.snapshot{for d in &s.disks{card(ui,|ui|{ui.label(&d.model);ui.label("Health: unknown");});}}}
+            Tab::Health=>self.health_ui(ui,ctx)
         });
     }
 }

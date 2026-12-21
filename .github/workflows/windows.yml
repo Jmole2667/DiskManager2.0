@@ -121,6 +121,6 @@ jobs:
           fi
           (cd dist && sha256sum -c DiskForge-Setup.exe.sha256 && sha256sum -c MoleDisk-Setup.exe.sha256)
           gh release create "$tag" --target "$COMMIT" --title "DiskForge $tag" --draft \
-            --notes "Windows x64 per-user installer. Read-only disk inventory and native batched directory scan. Unsigned executable. Legacy installer asset retained for migration from MoleDisk 0.1." \
+            --notes "Windows x64 per-user installer. Read-only native scanner, SHA-256 duplicate verification, device health queries and experimental NTFS diagnostic CLI. Unsigned executable." \
             dist/DiskForge-Setup.exe dist/DiskForge-Setup.exe.sha256 dist/MoleDisk-Setup.exe dist/MoleDisk-Setup.exe.sha256
           gh release edit "$tag" --draft=false --latest
