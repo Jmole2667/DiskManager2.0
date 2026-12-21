@@ -1,0 +1,139 @@
+// All device handles are opened read-only or without requested data access.
+// No disk-modifying IOCTL or storage write operation is exposed by this module.
+use crate::model::*;
+use std::{collections::BTreeSet, ffi::c_void, io, os::windows::ffi::OsStrExt, path::Path, ptr, time::Instant};
+type Handle = *mut c_void;
+const INVALID: Handle = -1isize as Handle;
+const GENERIC_READ:u32=0x80000000;
+const SHARE:u32=1|2|4;
+const OPEN_EXISTING:u32=3;
+const IOCTL_DISK_GET_DRIVE_LAYOUT_EX:u32=0x00070050;
+const IOCTL_DISK_GET_LENGTH_INFO:u32=0x0007405c;
+const IOCTL_STORAGE_QUERY_PROPERTY:u32=0x002d1400;
+const IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS:u32=0x00560000;
+
+#[link(name="kernel32")]
+extern "system" {
+    fn CreateFileW(name:*const u16,access:u32,share:u32,security:*mut c_void,creation:u32,flags:u32,template:Handle)->Handle;
+    fn CloseHandle(handle:Handle)->i32;
+    fn SetThreadErrorMode(mode:u32,old:*mut u32)->i32;
+    fn DeviceIoControl(handle:Handle,code:u32,input:*const c_void,input_len:u32,output:*mut c_void,output_len:u32,returned:*mut u32,overlapped:*mut c_void)->i32;
+    fn QueryDosDeviceW(name:*const u16,target:*mut u16,max:u32)->u32;
+    fn FindFirstVolumeW(name:*mut u16,len:u32)->Handle;
+    fn FindNextVolumeW(handle:Handle,name:*mut u16,len:u32)->i32;
+    fn FindVolumeClose(handle:Handle)->i32;
+    fn GetVolumePathNamesForVolumeNameW(volume:*const u16,paths:*mut u16,len:u32,required:*mut u32)->i32;
+    fn GetVolumeInformationW(root:*const u16,label:*mut u16,label_len:u32,serial:*mut u32,max_comp:*mut u32,flags:*mut u32,fs:*mut u16,fs_len:u32)->i32;
+    fn GetDiskFreeSpaceExW(root:*const u16,available:*mut u64,total:*mut u64,free:*mut u64)->i32;
+}
+struct Device(Handle);
+impl Drop for Device {fn drop(&mut self){unsafe{CloseHandle(self.0);}}}
+// Suppress removable-drive critical error dialog on worker threads.
+struct ErrorMode(Option<u32>);
+impl ErrorMode {
+    fn quiet()->Self {
+        let mut old=0u32;
+        if unsafe{SetThreadErrorMode(1,&mut old)} !=0 {Self(Some(old))}else{Self(None)}
+    }
+}
+impl Drop for ErrorMode {fn drop(&mut self){if let Some(old)=self.0{unsafe{SetThreadErrorMode(old,ptr::null_mut());}}}}
+struct VolumeFind(Handle);
+impl Drop for VolumeFind {fn drop(&mut self){unsafe {FindVolumeClose(self.0);}}}
+fn wide(s:&str)->Vec<u16>{Path::new(s).as_os_str().encode_wide().chain(Some(0)).collect()}
+fn from_wide(w:&[u16])->String {String::from_utf16_lossy(&w[..w.iter().position(|x|*x==0).unwrap_or(w.len())])}
+fn multistring(w:&[u16])->Vec<String>{w.split(|x|*x==0).take_while(|x|!x.is_empty()).map(String::from_utf16_lossy).collect()}
+fn open(path:&str,access:u32)->io::Result<Device>{
+    let path=wide(path);
+    let h=unsafe{CreateFileW(path.as_ptr(),access,SHARE,ptr::null_mut(),OPEN_EXISTING,0,ptr::null_mut())};
+    if h==INVALID{Err(io::Error::last_os_error())}else{Ok(Device(h))}
+}
+fn ioctl(dev:&Device,code:u32,input:&[u8],initial:usize)->io::Result<Vec<u8>>{
+    let mut size=initial.max(64);
+    loop{
+        let mut out=vec![0u8;size];let mut n=0u32;
+        let p=if input.is_empty(){ptr::null()}else{input.as_ptr().cast()};
+        let ok=unsafe{DeviceIoControl(dev.0,code,p,input.len() as u32,out.as_mut_ptr().cast(),size as u32,&mut n,ptr::null_mut())};
+        if ok!=0{
+            if (n as usize)>size{return Err(io::Error::new(io::ErrorKind::InvalidData,"invalid output size"));}
+            out.truncate(n as usize);return Ok(out);
+        }
+        let e=io::Error::last_os_error();
+        if matches!(e.raw_os_error(),Some(122|234)) && size<16*1024*1024{size*=2;continue;}
+        return Err(e);
+    }
+}
+fn physical_numbers()->io::Result<BTreeSet<u32>>{
+    let mut size=32768;
+    loop{
+        let mut out=vec![0u16;size];
+        let n=unsafe{QueryDosDeviceW(ptr::null(),out.as_mut_ptr(),size as u32)};
+        if n>0{
+            return Ok(multistring(&out[..n as usize]).into_iter().filter_map(|s|s.strip_prefix("PhysicalDrive")?.parse().ok()).collect());
+        }
+        let e=io::Error::last_os_error();if e.raw_os_error()==Some(122)&&size<2_000_000{size*=2;}else{return Err(e);}
+    }
+}
+fn volume_names()->io::Result<Vec<String>>{
+    let mut name=vec![0u16;1024];
+    let h=unsafe{FindFirstVolumeW(name.as_mut_ptr(),name.len() as u32)};
+    if h==INVALID{return Err(io::Error::last_os_error());}
+    let h=VolumeFind(h);let mut out=vec![from_wide(&name)];
+    loop {
+        if unsafe{FindNextVolumeW(h.0,name.as_mut_ptr(),name.len() as u32)}==0{
+            let e=io::Error::last_os_error();if e.raw_os_error()==Some(18){break;}return Err(e);
+        }
+        out.push(from_wide(&name));
+    }
+    Ok(out)
+}
+fn mounts(id:&[u16])->Vec<String>{
+    let mut paths=vec![0u16;1024];let mut required=0u32;
+    loop{
+        let ok=unsafe{GetVolumePathNamesForVolumeNameW(id.as_ptr(),paths.as_mut_ptr(),paths.len() as u32,&mut required)};
+        if ok!=0{return multistring(&paths);}
+        if required as usize>paths.len() && required<1024*1024{paths.resize(required as usize,0);}else{return Vec::new();}
+    }
+}
+fn query_volume(id:String)->Volume{
+    let _quiet=ErrorMode::quiet();
+    let w=wide(&id);let mounts=mounts(&w);
+    let mut label=vec![0u16;261];let mut fs=vec![0u16;261];
+    let valid=unsafe{GetVolumeInformationW(w.as_ptr(),label.as_mut_ptr(),261,ptr::null_mut(),ptr::null_mut(),ptr::null_mut(),fs.as_mut_ptr(),261)}!=0;
+    let(mut available,mut total,mut free)=(0u64,0u64,0u64);
+    let capacity=unsafe{GetDiskFreeSpaceExW(w.as_ptr(),&mut available,&mut total,&mut free)}!=0;
+    let extents=open(id.trim_end_matches('\\'),0).ok().and_then(|d|ioctl(&d,IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,&[],1024).ok()).and_then(|b|parse_extents(&b).ok()).unwrap_or_default();
+    Volume{id,mounts,label:if valid{from_wide(&label)}else{String::new()},filesystem:if valid{from_wide(&fs)}else{"Unknown".into()},total:capacity.then_some(total),free:capacity.then_some(free),extents}
+}
+fn query_disk(number:u32)->Disk{
+    let _quiet=ErrorMode::quiet();
+    let mut disk=Disk{number,model:format!("Physical drive {number}"),..Default::default()};
+    let path=format!(r"\\.\PhysicalDrive{}",number);
+    let dev=match open(&path,GENERIC_READ).or_else(|_|open(&path,0)){
+        Ok(d)=>d,Err(e)=>{disk.error=Some(e.to_string());return disk;}
+    };
+    // Query may work with zero requested data access when read access is denied.
+    if let Some(model)=ioctl(&dev,IOCTL_STORAGE_QUERY_PROPERTY,&[0u8;12],4096).ok().and_then(|b|parse_model(&b)){disk.model=model;}
+    if let Some(length)=ioctl(&dev,IOCTL_DISK_GET_LENGTH_INFO,&[],64).ok().and_then(|b|parse_length(&b)){disk.length=length;}
+    match ioctl(&dev,IOCTL_DISK_GET_DRIVE_LAYOUT_EX,&[],4096){
+        Ok(bytes)=>match parse_layout(&bytes){Ok(v)=>{disk.partitions=v;disk.layout_known=true;},Err(e)=>disk.error=Some(e.into())},
+        Err(e)=>disk.error=Some(format!("Partition layout unavailable: {e}")),
+    };
+    disk
+}
+pub fn inventory()->Snapshot{
+    // Independent bounded pool keeps refresh responsive while a space scan runs.
+    match rayon::ThreadPoolBuilder::new().num_threads(4).build(){
+        Ok(pool)=>pool.install(inventory_inner),
+        Err(e)=>Snapshot{warnings:vec![format!("Inventory worker pool: {e}")],..Default::default()},
+    }
+}
+fn inventory_inner()->Snapshot{
+    use rayon::prelude::*;
+    let started=Instant::now();let mut warnings=Vec::new();
+    let mut numbers=match physical_numbers(){Ok(n)=>n,Err(e)=>{warnings.push(format!("Physical drive discovery: {e}"));BTreeSet::new()}};
+    let ids=match volume_names(){Ok(v)=>v,Err(e)=>{warnings.push(format!("Volume discovery: {e}"));Vec::new()}};
+    let volumes:Vec<Volume>=ids.into_par_iter().map(query_volume).collect();
+    numbers.extend(volumes.iter().flat_map(|v|v.extents.iter().map(|e|e.disk)));
+    let disks:Vec<Disk>=numbers.into_iter().collect::<Vec<_>>().into_par_iter().map(query_disk).collect();
+    Snapshot{disks,volumes,elapsed_ms:started.elapsed().as_millis(),warnings}
+}
