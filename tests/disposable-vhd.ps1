@@ -91,3 +91,6 @@ try {
     }
     Remove-Item -LiteralPath $script -ErrorAction SilentlyContinue
 }
+
+# Expected rejection above sets LASTEXITCODE; all assertions passed.
+exit 0
