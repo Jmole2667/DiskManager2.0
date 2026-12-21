@@ -8,8 +8,10 @@ use index::{Index,Engine};
 use scan::Progress;
 use std::{path::PathBuf,sync::{Arc,mpsc::{self,Receiver},atomic::{AtomicBool,Ordering}},time::{Duration,Instant}};
 
-const BG:Color32=Color32::from_rgb(17,22,31);
-const PANEL:Color32=Color32::from_rgb(25,33,45);
+const BG:Color32=Color32::from_rgb(14,21,29);
+const PANEL:Color32=Color32::from_rgb(24,35,47);
+const BORDER:Color32=Color32::from_rgb(45,61,75);
+const TEXT:Color32=Color32::from_rgb(227,237,243);
 const ACCENT:Color32=Color32::from_rgb(81,204,190);
 const MUTED:Color32=Color32::from_rgb(146,163,181);
 const COLORS:[Color32;6]=[Color32::from_rgb(36,143,153),Color32::from_rgb(57,119,196),Color32::from_rgb(140,113,199),Color32::from_rgb(62,153,105),Color32::from_rgb(199,134,70),Color32::from_rgb(90,110,136)];
@@ -118,10 +120,31 @@ impl Updates {
 }
 impl App{
     fn new(cc:&eframe::CreationContext<'_>)->Self{
+        // Select the app's theme independently of the Windows system theme.
+        // Otherwise egui switches the text/style back to light on the next frame.
+        cc.egui_ctx.set_theme(egui::Theme::Dark);
         let mut style=(*cc.egui_ctx.style()).clone();
         style.visuals=egui::Visuals::dark();style.visuals.panel_fill=BG;style.visuals.window_fill=PANEL;
         style.visuals.faint_bg_color=PANEL;style.visuals.selection.bg_fill=Color32::from_rgb(39,86,91);
-        style.spacing.item_spacing=Vec2::new(10.0,8.0);cc.egui_ctx.set_style(style);
+        style.visuals.override_text_color=Some(TEXT);
+        style.visuals.extreme_bg_color=Color32::from_rgb(11,18,25);
+        style.visuals.widgets.inactive.bg_fill=Color32::from_rgb(33,48,60);
+        style.visuals.widgets.inactive.weak_bg_fill=Color32::from_rgb(33,48,60);
+        style.visuals.widgets.hovered.bg_fill=Color32::from_rgb(43,68,78);
+        style.visuals.widgets.hovered.weak_bg_fill=Color32::from_rgb(43,68,78);
+        style.visuals.widgets.active.bg_fill=Color32::from_rgb(43,86,88);
+        style.visuals.widgets.active.weak_bg_fill=Color32::from_rgb(43,86,88);
+        style.visuals.widgets.inactive.fg_stroke.color=TEXT;
+        style.visuals.widgets.hovered.fg_stroke.color=Color32::WHITE;
+        style.visuals.widgets.noninteractive.fg_stroke.color=TEXT;
+        style.visuals.window_stroke=egui::Stroke::new(1.0_f32,BORDER);
+        style.spacing.item_spacing=Vec2::new(10.0,10.0);
+        style.spacing.button_padding=Vec2::new(10.0,6.0);
+        style.text_styles.insert(egui::TextStyle::Heading,egui::FontId::proportional(25.0));
+        style.text_styles.insert(egui::TextStyle::Body,egui::FontId::proportional(15.0));
+        style.text_styles.insert(egui::TextStyle::Button,egui::FontId::proportional(14.0));
+        style.text_styles.insert(egui::TextStyle::Small,egui::FontId::proportional(12.0));
+        cc.egui_ctx.set_style(style);
         let history_path=history::data_dir().map(|p|p.join("history.json"));
         let (history,history_status)=match history_path.as_deref().map(history::History::load){
             Some(Ok(h))=>(h,String::new()),Some(Err(e))=>(history::History::default(),format!("History unavailable: {e}")),
@@ -394,24 +417,35 @@ Partition ID: {}",t.disk_id,t.partition_id)).small().color(MUTED));
         });
         let Some(s)=&self.snapshot else{ui.spinner();ui.label("Discovering storage…");return;};
         let total=s.disks.iter().map(|d|d.length).fold(0u64,u64::saturating_add);
-        ui.horizontal_wrapped(|ui|{
-            stat(ui,"Known disk capacity",gib(total));stat(ui,"Physical disks",s.disks.len().to_string());
-            stat(ui,"Volumes",s.volumes.len().to_string());stat(ui,"Inventory latency",format!("{} ms",s.elapsed_ms));
-        });
+        let free=s.volumes.iter().filter(|v|!v.mounts.is_empty()).filter_map(|v|v.free).fold(0u64,u64::saturating_add);
+        let capacity=if s.disks.is_empty()||total==0{"Unknown".into()}else if s.disks.iter().any(|d|d.length==0){format!("{} known",gib(total))}else{gib(total)};
+        let free=if s.volumes.iter().any(|v|!v.mounts.is_empty()&&v.free.is_some()){gib(free)}else{"Unknown".into()};
+        card(ui,|ui|{ui.columns(4,|cols|{
+            stat(&mut cols[0],"Disk capacity",capacity);stat(&mut cols[1],"Mounted free space",free);
+            stat(&mut cols[2],"Physical disks",s.disks.len().to_string());stat(&mut cols[3],"Volumes",s.volumes.len().to_string());
+        });});
+        ui.label(RichText::new(format!("Inventory refreshed in {} ms",s.elapsed_ms)).small().color(MUTED));
         for warning in &s.warnings{ui.colored_label(Color32::LIGHT_YELLOW,warning);}
         let mut request=None;
         egui::ScrollArea::vertical().show(ui,|ui|{
             for d in &s.disks{card(ui,|ui|{
                 ui.horizontal(|ui|{ui.label(RichText::new(format!("Disk {}  ·  {}",d.number,d.model)).strong());ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{ui.label(if d.length>0{gib(d.length)}else{"Size unknown".into()});});});
-                partition_bar(ui,d);
+                if d.layout_known{partition_bar(ui,d);}else{
+                    mapped_volume_bar(ui,d,&s.volumes);
+                    ui.label(RichText::new("Full partition layout unavailable; showing mapped volume extents only.").small().color(MUTED));
+                }
                 if let Some(e)=&d.error{ui.colored_label(Color32::LIGHT_YELLOW,e);}
                 if self.tab==Tab::Disks && d.layout_known{
                     for p in &d.partitions{ui.horizontal(|ui|{ui.label(format!("#{} · {}",p.number,if p.name.is_empty(){&p.style}else{&p.name}));ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{ui.label(format!("{}  ·  offset {}",gib(p.length),gib(p.start)));});});}
                 }
             });}
             if s.disks.is_empty(){ui.label("No physical disks were discovered.");}
-            ui.heading("Volumes");
-            for v in &s.volumes{if volume_row(ui,v){request=v.mounts.first().cloned();}}
+            ui.heading("Mounted volumes");
+            for v in s.volumes.iter().filter(|v|!v.mounts.is_empty()){if volume_row(ui,v){request=v.mounts.first().cloned();}}
+            let hidden=s.volumes.iter().filter(|v|v.mounts.is_empty()).count();
+            if hidden>0{ui.collapsing(format!("Unmounted / hidden volumes ({hidden})"),|ui|{
+                for v in s.volumes.iter().filter(|v|v.mounts.is_empty()){volume_row(ui,v);}
+            });}
         });
         if let Some(path)=request{self.scan_path=path;self.tab=Tab::Space;self.start_scan(ctx.clone());}
     }
@@ -620,7 +654,7 @@ Partition ID: {}",t.disk_id,t.partition_id)).small().color(MUTED));
     }
 }
 fn card(ui:&mut egui::Ui,body:impl FnOnce(&mut egui::Ui)){
-    egui::Frame::new().fill(PANEL).corner_radius(egui::CornerRadius::same(8)).inner_margin(12).show(ui,body);
+    egui::Frame::new().fill(PANEL).stroke(egui::Stroke::new(1.0_f32,BORDER)).corner_radius(egui::CornerRadius::same(8)).inner_margin(14).show(ui,body);
 }
 fn stat(ui:&mut egui::Ui,title:&str,value:String){ui.vertical(|ui|{ui.label(RichText::new(title).color(MUTED).small());ui.label(RichText::new(value).size(21.0).strong());});}
 fn partition_bar(ui:&mut egui::Ui,disk:&Disk){
@@ -635,6 +669,22 @@ fn partition_bar(ui:&mut egui::Ui,disk:&Disk){
         if r.width()>56.0{ui.painter().text(r.center(),egui::Align2::CENTER_CENTER,format!("#{}  {}",p.number,gib(p.length)),egui::FontId::proportional(12.0),Color32::WHITE);}
         ui.interact(r,ui.id().with((disk.number,p.number)),Sense::hover()).on_hover_text(format!("Partition {}  ·  {}",p.number,gib(p.length)));
     }
+}
+fn mapped_volume_bar(ui:&mut egui::Ui,disk:&Disk,volumes:&[Volume]){
+    let bound=volumes.iter().flat_map(|v|v.extents.iter()).filter(|e|e.disk==disk.number).map(|e|e.start.saturating_add(e.length)).max().unwrap_or(0);
+    let total=disk.length.max(bound);
+    if total==0{ui.label(RichText::new("No mapped volume extents").color(MUTED));return;}
+    let(rect,_)=ui.allocate_exact_size(Vec2::new(ui.available_width().max(100.0),40.0),Sense::hover());
+    ui.painter().rect_filled(rect,4.0,Color32::from_rgb(44,52,62));
+    for(i,v)in volumes.iter().enumerate(){for e in v.extents.iter().filter(|e|e.disk==disk.number){
+        let start=(e.start as f64/total as f64).clamp(0.0,1.0);let end=(e.start.saturating_add(e.length)as f64/total as f64).clamp(0.0,1.0);
+        if end<=start{continue;}
+        let r=egui::Rect::from_min_max(egui::pos2(rect.left()+rect.width()*start as f32,rect.top()+1.0),egui::pos2(rect.left()+rect.width()*end as f32,rect.bottom()-1.0));
+        ui.painter().rect_filled(r,2.0,COLORS[i%COLORS.len()]);
+        let label=v.mounts.first().map(String::as_str).unwrap_or("Unmounted");
+        if r.width()>64.0{ui.painter().with_clip_rect(r).text(r.center(),egui::Align2::CENTER_CENTER,format!("{label}  {}",gib(e.length)),egui::FontId::proportional(13.0),Color32::WHITE);}
+    }}
+    if disk.length==0{ui.label(RichText::new(format!("At least {} mapped; physical size unknown",gib(bound))).small().color(MUTED));}
 }
 fn volume_row(ui:&mut egui::Ui,v:&Volume)->bool{
     let mut chosen=false;card(ui,|ui|{
@@ -682,14 +732,24 @@ impl eframe::App for App{
         self.poll(ctx);self.watch_index(ctx);
         #[cfg(windows)] self.updates.tick(ctx,self.inventory_rx.is_none()&&self.scan_rx.is_none()&&(self.scan_result.is_none()||self.cached||(self.cache_enabled&&self.cache_status=="Local index saved"))&&self.bench_rx.is_none()&&self.dup_rx.is_none()&&self.health_rx.is_none()&&self.cache_rx.is_none()&&self.cache_save_rx.is_none()&&self.read_rx.is_none()&&self.map_rx.is_none()&&self.plan_rx.is_none()&&self.export_rx.is_none()&&self.watch_rx.is_none());
         if self.inventory_rx.is_some()||self.scan_rx.is_some()||self.search_rx.is_some()||self.bench_rx.is_some()||self.dup_rx.is_some()||self.health_rx.is_some()||self.cache_rx.is_some()||self.cache_save_rx.is_some()||self.read_rx.is_some()||self.map_rx.is_some()||self.plan_rx.is_some()||self.export_rx.is_some()||self.watch_rx.is_some(){ctx.request_repaint_after(Duration::from_millis(150));}
-        egui::SidePanel::left("navigation").exact_width(183.0).resizable(false).frame(egui::Frame::new().fill(PANEL).inner_margin(12)).show(ctx,|ui|{
-            ui.add_space(8.0);ui.label(RichText::new("DiskForge").size(24.0).strong().color(ACCENT));ui.add_space(16.0);
+        egui::SidePanel::left("navigation").exact_width(200.0).resizable(false).frame(egui::Frame::new().fill(Color32::from_rgb(17,27,38)).stroke(egui::Stroke::new(1.0_f32,BORDER)).inner_margin(12)).show(ctx,|ui|{
+            ui.add_space(8.0);ui.horizontal(|ui|{
+                let(r,_)=ui.allocate_exact_size(Vec2::splat(30.0),Sense::hover());
+                ui.painter().rect_filled(r,7.0,Color32::from_rgb(31,72,75));
+                for n in 0..3{let y=r.top()+7.0+n as f32*7.0;ui.painter().line_segment([egui::pos2(r.left()+6.0,y),egui::pos2(r.right()-6.0,y)],egui::Stroke::new(3.0_f32,ACCENT));}
+                ui.label(RichText::new("DiskForge").size(22.0).strong().color(TEXT));
+            });ui.add_space(20.0);
             for(tab,label)in[(Tab::Overview,"Overview"),(Tab::Disks,"Disks & partitions"),(Tab::Space,"Space analyser"),(Tab::Search,"File search"),(Tab::History,"Storage history"),(Tab::Health,"Drive health"),(Tab::Allocation,"Allocation map"),(Tab::Planner,"Resize planner"),(Tab::Bench,"Benchmarks"),(Tab::Settings,"Settings")]{
-                ui.selectable_value(&mut self.tab,tab,label);
+                let(r,response)=ui.allocate_exact_size(Vec2::new(ui.available_width(),35.0),Sense::click());
+                let selected=self.tab==tab;
+                if selected||response.hovered(){ui.painter().rect_filled(r,5.0,if selected{Color32::from_rgb(33,70,77)}else{Color32::from_rgb(31,46,58)});}
+                if selected{ui.painter().rect_filled(egui::Rect::from_min_size(r.min,Vec2::new(3.0,r.height())),2.0,ACCENT);}
+                ui.painter().text(egui::pos2(r.left()+12.0,r.center().y),egui::Align2::LEFT_CENTER,label,egui::FontId::proportional(14.0),if selected{Color32::WHITE}else{TEXT});
+                if response.clicked(){self.tab=tab;}
             }
             ui.separator();ui.label(RichText::new("READ-ONLY").small().color(ACCENT));ui.label(RichText::new(concat!("v",env!("CARGO_PKG_VERSION"))).small().color(MUTED));
         });
-        egui::CentralPanel::default().show(ctx,|ui|match self.tab{
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(BG).inner_margin(18)).show(ctx,|ui|match self.tab{
             Tab::Overview|Tab::Disks=>self.disks(ui,ctx),Tab::Space=>self.space(ui,ctx),Tab::Search=>self.search_ui(ui,ctx),
             Tab::History=>self.history_ui(ui),Tab::Bench=>self.bench_ui(ui,ctx),Tab::Settings=>self.settings(ui,ctx),
             Tab::Health=>self.health_ui(ui,ctx),Tab::Allocation=>self.map_ui(ui,ctx),Tab::Planner=>self.planner_ui(ui,ctx)
@@ -700,3 +760,4 @@ fn main()->eframe::Result<()>{
     let options=eframe::NativeOptions{viewport:egui::ViewportBuilder::default().with_inner_size([1100.0,740.0]).with_min_inner_size([760.0,480.0]),..Default::default()};
     eframe::run_native("DiskForge",options,Box::new(|cc|Ok(Box::new(App::new(cc)))))
 }
+

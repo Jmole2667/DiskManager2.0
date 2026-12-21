@@ -11,7 +11,7 @@ through their original automatic updater. The per-user install location and
 application ID are retained; no second installation is needed. Builds are
 currently unsigned, so verify the GitHub release and its SHA-256 before installing.
 
-## Current source features (0.6)
+## Current source features (0.6.1)
 
 - Native Windows disk/volume discovery and proportional partition display.
 - Read-only native batched directory enumeration (FILE_ID_EXTD_DIR_INFO),

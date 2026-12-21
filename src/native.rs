@@ -114,6 +114,12 @@ fn query_disk(number:u32)->Disk{
     // Query may work with zero requested data access when read access is denied.
     if let Some(model)=ioctl(&dev,IOCTL_STORAGE_QUERY_PROPERTY,&[0u8;12],4096).ok().and_then(|b|parse_model(&b)){disk.model=model;}
     if let Some(length)=ioctl(&dev,IOCTL_DISK_GET_LENGTH_INFO,&[],64).ok().and_then(|b|parse_length(&b)){disk.length=length;}
+    if disk.length==0{
+        // DISK_GEOMETRY_EX exposes DiskSize through an any-access query.
+        if let Some(length)=ioctl(&dev,0x000700a0,&[],1024).ok().and_then(|b|b.get(24..32).and_then(|v|v.try_into().ok()).map(u64::from_le_bytes)){
+            if length<=i64::MAX as u64{disk.length=length;}
+        }
+    }
     match ioctl(&dev,IOCTL_DISK_GET_DRIVE_LAYOUT_EX,&[],4096){
         Ok(bytes)=>match parse_layout(&bytes){Ok(v)=>{disk.partitions=v;disk.layout_known=true;},Err(e)=>disk.error=Some(e.into())},
         Err(e)=>disk.error=Some(format!("Partition layout unavailable: {e}")),
