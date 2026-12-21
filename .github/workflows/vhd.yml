@@ -1,0 +1,26 @@
+name: Disposable VHD validation
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'src/allocation.rs'
+      - 'src/planner.rs'
+      - 'src/native.rs'
+      - 'tests/disposable-vhd.ps1'
+      - '.github/workflows/vhd.yml'
+permissions:
+  contents: read
+jobs:
+  vhd:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup default stable-x86_64-pc-windows-msvc
+      - run: cargo build --release --bin md-bench
+      - name: Validate disposable virtual disk only
+        shell: pwsh
+        run: ./tests/disposable-vhd.ps1

@@ -11,9 +11,18 @@ fn main(){
             for d in i.disks{if let Some(e)=d.error{eprintln!("Disk {}: {}",d.number,e);}}
         }
         #[cfg(not(windows))] eprintln!("Inventory requires Windows.");
+    }else if args.first().and_then(|a|a.to_str())==Some("allocation")&&args.len()==2{
+        #[cfg(windows)] match moledisk::native::allocation_map(&args[1].to_string_lossy(),&AtomicBool::new(false)){
+            Ok(m)=>println!("allocation,{},{},{}",m.elapsed_ms,m.total,m.bins.iter().map(|b|b.allocated).sum::<u64>()),
+            Err(e)=>{eprintln!("Allocation map unavailable: {e}");std::process::exit(1);}
+        }
+        #[cfg(not(windows))] eprintln!("Windows required");
+    }else if args.first().and_then(|a|a.to_str())==Some("plan")&&args.len()==3{
+        let d=args[1].to_string_lossy().parse::<u32>().expect("Disk number");let p=args[2].to_string_lossy().parse::<u32>().expect("Partition number");
+        match moledisk::planner::query(d,p){Ok(t)=>println!("{t:#?}"),Err(e)=>{eprintln!("{e}");std::process::exit(1);}}
     }else if args.first().and_then(|a|a.to_str())==Some("mft")&&args.len()==2{
         #[cfg(windows)] match moledisk::native::mft_diagnostic(&args[1].to_string_lossy(),&AtomicBool::new(false)){
-            Ok(m)=>{println!("records,files,directories,extensions,invalid,bytes_read,elapsed_ms");println!("{},{},{},{},{},{},{}",m.records,m.active_files,m.active_directories,m.extension_records,m.invalid_records,m.bytes_read,m.elapsed_ms);}
+            Ok(m)=>{println!("records,files,directories,extensions,invalid,bytes_read,elapsed_ms,known_file_records,unknown_file_records,partial_logical_bytes,partial_allocated_bytes");println!("{},{},{},{},{},{},{},{},{},{},{}",m.records,m.active_files,m.active_directories,m.extension_records,m.invalid_records,m.bytes_read,m.elapsed_ms,m.known_file_records,m.unknown_file_records,m.diagnostic_logical,m.diagnostic_allocated);}
             Err(e)=>{eprintln!("MFT diagnostic unavailable: {e}");std::process::exit(1);}
         }
         #[cfg(not(windows))] eprintln!("MFT requires Windows");
@@ -42,5 +51,5 @@ fn main(){
         if let Some(error)=r.root_error{eprintln!("{error}");std::process::exit(1);}
         println!("operation,elapsed_ms,files,logical_bytes,errors,skipped");
         println!("scan,{},{},{},{},{}",r.elapsed_ms,p.files.load(Ordering::Relaxed),p.bytes.load(Ordering::Relaxed),p.denied.load(Ordering::Relaxed),p.skipped.load(Ordering::Relaxed));
-    }else{eprintln!("Usage: md-bench inventory | md-bench scan <directory> | md-bench index <directory> | md-bench walk <directory> | md-bench journal C: | md-bench mft C:");std::process::exit(2);}
+    }else{eprintln!("Usage: md-bench inventory | md-bench scan <directory> | md-bench index <directory> | md-bench walk <directory> | md-bench journal C: | md-bench mft C: | md-bench allocation C: | md-bench plan <disk> <partition>");std::process::exit(2);}
 }

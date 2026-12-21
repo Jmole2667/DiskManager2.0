@@ -1,4 +1,4 @@
-# MoleDisk performance and development roadmap
+# DiskForge performance and development roadmap
 
 Goal: one Windows disk-management tool offering very fast drive discovery,
 partition management, health data and whole-drive space analysis. Measure the

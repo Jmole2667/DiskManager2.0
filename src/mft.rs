@@ -1,7 +1,7 @@
 // Experimental read-only MFT reader. Geometry + record 0 runlist are validated
 // before reading. Split attribute lists, sparse MFT extents, malformed records
 // and unsupported versions fail closed. This diagnostic counts records, not
-// storage usage; the production analyser still uses native directory batches.
+// complete storage usage; the production analyser still uses native directory batches.
 use std::io;
 fn bad()->io::Error{io::Error::new(io::ErrorKind::InvalidData,"Unsupported or malformed NTFS metadata")}
 fn u16_at(b:&[u8],o:usize)->io::Result<u16>{Ok(u16::from_le_bytes(b.get(o..o+2).ok_or_else(bad)?.try_into().map_err(|_|bad())?))}
@@ -78,8 +78,61 @@ pub fn mft_runs(record:&mut[u8],g:Geometry)->io::Result<Vec<Run>>{
     }
     found.ok_or_else(bad)
 }
+// Interpret only self-contained active base records. Attribute lists,
+// compressed/sparse streams and malformed or ambiguous data remain unknown.
+// These diagnostic sizes are not a substitute for live filesystem totals.
+#[derive(Debug,Clone,Default)]
+pub struct Metadata{
+    pub names:Vec<Name>,pub logical:u64,pub allocated:u64,pub streams:u64,pub reparse:bool,
+}
+#[derive(Debug,Clone)]
+pub struct Name{pub parent_reference:u64,pub namespace:u8,pub utf16:Vec<u16>}
+pub fn metadata(record:&[u8])->io::Result<Metadata>{
+    let flags=u16_at(record,22)?;
+    if flags&1==0||u64_at(record,32)?!=0{return Err(bad());}
+    let mut off=u16_at(record,20)? as usize;let used=u32_at(record,24)? as usize;
+    if used>record.len()||off<48||off>=used{return Err(bad());}
+    let mut meta=Metadata::default();let mut streams=std::collections::HashSet::new();let mut terminated=false;
+    while off<used{
+        let r=&record[off..used];let typ=u32_at(r,0)?;
+        if typ==u32::MAX{terminated=true;break;}
+        let size=u32_at(r,4)? as usize;if size<24||size%8!=0||size>r.len(){return Err(bad());}
+        let a=&r[..size];let nonresident=a[8];let name_len=a[9]as usize;let name_off=u16_at(a,10)?as usize;
+        if nonresident>1{return Err(bad());}
+        if typ==0x20{return Err(bad());} // requires resolving external records first
+        let resident=||->io::Result<&[u8]>{
+            if nonresident!=0{return Err(bad());}
+            let length=u32_at(a,16)?as usize;let start=u16_at(a,20)?as usize;
+            if start<24{return Err(bad());}a.get(start..start.checked_add(length).ok_or_else(bad)?).ok_or_else(bad)
+        };
+        if typ==0x30{
+            let v=resident()?;if v.len()<66{return Err(bad());}
+            let chars=v[64]as usize;let namespace=v[65];if namespace>3||chars==0{return Err(bad());}
+            let name=v.get(66..66+chars*2).ok_or_else(bad)?;
+            if namespace!=2{meta.names.push(Name{parent_reference:u64_at(v,0)?,namespace,utf16:name.chunks_exact(2).map(|x|u16::from_le_bytes([x[0],x[1]])).collect()});}
+            if u32_at(v,56)?&0x400!=0{meta.reparse=true;}
+        }else if typ==0xc0{meta.reparse=true;}
+        else if typ==0x80 {
+            let name=if name_len==0{Vec::new()}else{
+                let minimum=if nonresident==0{24}else{64};if name_off<minimum{return Err(bad());}
+                a.get(name_off..name_off+2*name_len).ok_or_else(bad)?.to_vec()
+            };
+            if !streams.insert(name)||u16_at(a,12)?!=0{return Err(bad());}
+            let (logical,allocated)=if nonresident==0{(resident()?.len()as u64,0)}else{
+                if size<64||u64_at(a,16)?!=0||u16_at(a,32)?as usize>=size||u16_at(a,32)?<64{return Err(bad());}
+                let allocated=u64_at(a,40)?;let logical=u64_at(a,48)?;
+                if allocated<logical{return Err(bad());}(logical,allocated)
+            };
+            meta.logical=meta.logical.checked_add(logical).ok_or_else(bad)?;
+            meta.allocated=meta.allocated.checked_add(allocated).ok_or_else(bad)?;meta.streams+=1;
+        }
+        off+=size;
+    }
+    if !terminated||meta.names.is_empty(){return Err(bad());}
+    Ok(meta)
+}
 #[derive(Debug,Default,Clone,Copy)]
-pub struct Summary{pub records:u64,pub active_files:u64,pub active_directories:u64,pub extension_records:u64,pub invalid_records:u64,pub bytes_read:u64,pub elapsed_ms:u128}
+pub struct Summary{pub records:u64,pub active_files:u64,pub active_directories:u64,pub extension_records:u64,pub invalid_records:u64,pub bytes_read:u64,pub elapsed_ms:u128,pub known_file_records:u64,pub unknown_file_records:u64,pub diagnostic_logical:u64,pub diagnostic_allocated:u64}
 impl Summary{
     pub fn inspect(&mut self,record:&mut[u8],slot:u64){
         self.records+=1;
@@ -88,12 +141,33 @@ impl Summary{
         let flags=u16_at(record,22).unwrap_or(0);
         if flags&1==0||slot<16{return;}
         if u64_at(record,32).unwrap_or(0)!=0{self.extension_records+=1;}
-        else if flags&2!=0{self.active_directories+=1;}else{self.active_files+=1;}
+        else if flags&2!=0{self.active_directories+=1;}else{
+            self.active_files+=1;
+            if let Ok(m)=metadata(record){
+                if !m.reparse&&m.streams>0{
+                    self.known_file_records+=1;self.diagnostic_logical=self.diagnostic_logical.saturating_add(m.logical);
+                    self.diagnostic_allocated=self.diagnostic_allocated.saturating_add(m.allocated);
+                }else{self.unknown_file_records+=1;}
+            }else{self.unknown_file_records+=1;}
+        }
     }
 }
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn self_contained_metadata(){
+        // Post-fixup record with a FILE_NAME attribute and a 5-byte resident
+        // unnamed stream. An external attribute list must be rejected.
+        let mut r=vec![0u8;1024];r[20..22].copy_from_slice(&56u16.to_le_bytes());r[22..24].copy_from_slice(&1u16.to_le_bytes());
+        let o=56; r[o..o+4].copy_from_slice(&0x30u32.to_le_bytes());r[o+4..o+8].copy_from_slice(&96u32.to_le_bytes());
+        r[o+16..o+20].copy_from_slice(&68u32.to_le_bytes());r[o+20..o+22].copy_from_slice(&24u16.to_le_bytes());
+        r[o+24+64]=1;r[o+24+65]=1;r[o+24+66]=b'a';
+        let d=o+96;r[d..d+4].copy_from_slice(&0x80u32.to_le_bytes());r[d+4..d+8].copy_from_slice(&32u32.to_le_bytes());
+        r[d+16..d+20].copy_from_slice(&5u32.to_le_bytes());r[d+20..d+22].copy_from_slice(&24u16.to_le_bytes());
+        let end=d+32;r[end..end+4].copy_from_slice(&u32::MAX.to_le_bytes());r[24..28].copy_from_slice(&((end+4)as u32).to_le_bytes());
+        let m=metadata(&r).unwrap();assert_eq!(m.logical,5);assert_eq!(m.allocated,0);assert_eq!(m.names[0].utf16,vec![97]);
+        r[d..d+4].copy_from_slice(&0x20u32.to_le_bytes());assert!(metadata(&r).is_err());
+    }
     #[test]fn negative_delta_and_bounds(){
         let r=runs(&[0x11,3,10,0x11,2,0xfe,0],20).unwrap();
         assert_eq!(r[1].lcn,8);assert_eq!(r[1].clusters,2);

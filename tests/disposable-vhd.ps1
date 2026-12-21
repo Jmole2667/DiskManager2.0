@@ -1,0 +1,78 @@
+# CI ONLY. Never accepts a disk number, path or mount from a caller.
+# All write operations are restricted to an independently verified, newly
+# created, file-backed virtual disk under the runner temporary directory.
+$ErrorActionPreference = 'Stop'
+if ($env:GITHUB_ACTIONS -ne 'true' -or -not $env:RUNNER_TEMP) { throw 'CI-only fixture' }
+$path = Join-Path $env:RUNNER_TEMP ("diskforge-test-" + [guid]::NewGuid().ToString() + ".vhd")
+$script = "$path.diskpart.txt"
+if (Test-Path -LiteralPath $path) { throw 'Fixture already exists' }
+try {
+    ('create vdisk file="' + $path + '" maximum=512 type=expandable') | Set-Content -LiteralPath $script -Encoding ascii
+    & "$env:SystemRoot\System32\diskpart.exe" /s $script
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $path)) { throw 'Could not create disposable VHD' }
+    Mount-DiskImage -ImagePath $path -ErrorAction Stop | Out-Null
+    function Get-FixtureDisk {
+        $image = Get-DiskImage -ImagePath $path
+        if (-not $image.Attached -or $image.ImagePath -ne $path) { throw 'VHD association not verified' }
+        $items = @($image | Get-Disk)
+        if ($items.Count -ne 1) { throw 'Ambiguous VHD association' }
+        $d = $items[0]
+        if ($d.IsBoot -or $d.IsSystem -or $d.IsOffline -or $d.IsReadOnly -or
+            $d.BusType -ne 'File Backed Virtual' -or $d.Size -ne 536870912 -or
+            [string]::IsNullOrWhiteSpace($d.UniqueId)) { throw 'Unsafe VHD fixture target' }
+        return $d
+    }
+    $d = Get-FixtureDisk
+    if ($d.PartitionStyle -ne 'RAW' -or $d.NumberOfPartitions -ne 0) { throw 'Fixture not blank' }
+    $identity = $d.UniqueId
+    Initialize-Disk -InputObject $d -PartitionStyle GPT -ErrorAction Stop
+    $d = Get-FixtureDisk
+    # A RAW -> GPT initialization may assign a new disk ID; use the new unique
+    # ID for every subsequent operation, but always verify the image association.
+    $identity = $d.UniqueId
+    $p = New-Partition -InputObject $d -Size 320MB -AssignDriveLetter -ErrorAction Stop
+    $d = Get-FixtureDisk
+    if ($d.UniqueId -ne $identity -or $p.DiskNumber -ne $d.Number) { throw 'Fixture identity changed' }
+    $p = Get-Partition -DiskNumber $d.Number -PartitionNumber $p.PartitionNumber
+    if ($p.IsBoot -or $p.IsSystem -or -not $p.DriveLetter -or [string]::IsNullOrWhiteSpace($p.Guid)) { throw 'Unexpected fixture partition' }
+    Format-Volume -Partition $p -FileSystem NTFS -NewFileSystemLabel 'DiskForgeFixture' -Confirm:$false -Force -ErrorAction Stop | Out-Null
+    $root = "$($p.DriveLetter):\"
+    $file = Join-Path $root 'test.bin'
+    [IO.File]::WriteAllBytes($file, [byte[]]::new(65536))
+    & target/release/md-bench.exe index $root
+    if ($LASTEXITCODE -ne 0) { throw 'Index fixture failed' }
+    & target/release/md-bench.exe allocation "$($p.DriveLetter):"
+    if ($LASTEXITCODE -ne 0) { throw 'Allocation fixture failed' }
+    & target/release/md-bench.exe plan $d.Number $p.PartitionNumber
+    if ($LASTEXITCODE -ne 0) { throw 'Partition preview fixture failed' }
+    # Probe direct NTFS diagnostic. Unsupported MFT layout is reported, not
+    # silently treated as a normal filesystem scan.
+    & target/release/md-bench.exe mft "$($p.DriveLetter):"
+    if ($LASTEXITCODE -ne 0) { Write-Warning 'Experimental MFT diagnostic declined fixture' }
+    # Exercise provider only, never invoke unvalidated app write functionality.
+    $d = Get-FixtureDisk
+    if ($d.UniqueId -ne $identity) { throw 'Fixture identity changed' }
+    $current = Get-Partition -DiskNumber $d.Number -PartitionNumber $p.PartitionNumber
+    if ($current.Guid -ne $p.Guid -or $current.Offset -ne $p.Offset -or $current.Size -ne $p.Size) { throw 'Fixture partition changed' }
+    $limits = Get-PartitionSupportedSize -InputObject $current
+    if ($limits.SizeMax -le $current.Size) { throw 'Test extension is unsupported' }
+    $newSize = 384MB
+    if ($newSize -gt $limits.SizeMax) { throw 'Unexpected fixture capacity' }
+    Resize-Partition -InputObject $current -Size $newSize -ErrorAction Stop
+    $current = Get-Partition -DiskNumber $d.Number -PartitionNumber $p.PartitionNumber
+    if ($current.Size -ne $newSize -or (Get-Item -LiteralPath $file).Length -ne 65536) { throw 'Extension verification failed' }
+    $limits = Get-PartitionSupportedSize -InputObject $current
+    if ($p.Size -lt $limits.SizeMin) { throw 'Fixture shrink unsupported' }
+    $d = Get-FixtureDisk
+    if ($d.UniqueId -ne $identity -or $current.DiskNumber -ne $d.Number) { throw 'Fixture identity changed' }
+    Resize-Partition -InputObject $current -Size $p.Size -ErrorAction Stop
+    $current = Get-Partition -DiskNumber $d.Number -PartitionNumber $p.PartitionNumber
+    if ($current.Size -ne $p.Size -or (Get-Item -LiteralPath $file).Length -ne 65536) { throw 'Shrink verification failed' }
+    Write-Host 'VHD fixture: provider extend/shrink preserved fixture file.'
+} finally {
+    if (Test-Path -LiteralPath $path) {
+        try { Dismount-DiskImage -ImagePath $path -ErrorAction Stop | Out-Null } catch { Write-Warning $_ }
+        Remove-Item -LiteralPath $path -ErrorAction SilentlyContinue
+    }
+    Remove-Item -LiteralPath $script -ErrorAction SilentlyContinue
+}

@@ -12,3 +12,6 @@ pub mod journal;
 pub mod mft;
 pub mod cache;
 pub mod readbench;
+
+pub mod allocation;
+pub mod planner;

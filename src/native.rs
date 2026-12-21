@@ -336,3 +336,22 @@ pub fn root_journal(root:&Path)->io::Result<(String,crate::journal::Checkpoint)>
     let(_,id)=volume_for_path(root)?;
     Ok((id,journal_checkpoint(&letter)?))
 }
+
+// Read a bounded chunk of the volume bitmap at a time. ERROR_MORE_DATA can
+// contain valid partial data, so it is handled separately from generic IOCTLs.
+pub fn allocation_map(letter:&str,cancel:&std::sync::atomic::AtomicBool)->io::Result<crate::allocation::Map>{
+    use std::sync::atomic::Ordering;
+    let _quiet=ErrorMode::quiet();let d=open_volume(letter)?;let started=Instant::now();
+    let mut out=vec![0u8;1024*1024];let mut cursor=0u64;let mut map=None;
+    loop{
+        if cancel.load(Ordering::Relaxed){return Err(io::Error::other("Cancelled"));}
+        let input=cursor.to_le_bytes();let mut n=0u32;
+        let ok=unsafe{DeviceIoControl(d.0,0x0009006f,input.as_ptr().cast(),8,out.as_mut_ptr().cast(),out.len() as u32,&mut n,ptr::null_mut())};
+        if ok==0{let e=io::Error::last_os_error();if e.raw_os_error()!=Some(234){return Err(e);}}
+        let b=out.get(..n as usize).ok_or_else(||io::Error::other("Invalid bitmap response length"))?;
+        if map.is_none(){map=Some(crate::allocation::Map::from_first(b)?);}
+        let m=map.as_mut().unwrap();cursor=m.add(b,cursor)?;
+        if cursor==m.total{m.elapsed_ms=started.elapsed().as_millis();return Ok(map.unwrap());}
+        if ok!=0||cursor%8!=0{return Err(io::Error::other("Unexpected incomplete bitmap"));}
+    }
+}

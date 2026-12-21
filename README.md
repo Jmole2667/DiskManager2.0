@@ -11,7 +11,7 @@ through their original automatic updater. The per-user install location and
 application ID are retained; no second installation is needed. Builds are
 currently unsigned, so verify the GitHub release and its SHA-256 before installing.
 
-## Current source features (0.4)
+## Current source features (0.5)
 
 - Native Windows disk/volume discovery and proportional partition display.
 - Read-only native batched directory enumeration (FILE_ID_EXTD_DIR_INFO),
@@ -30,13 +30,18 @@ currently unsigned, so verify the GitHub release and its SHA-256 before installi
 - Experimental elevated NTFS diagnostics: USN journal checkpoint/enumeration,
   checked V2/V3 record parsing and direct MFT extent reading with validated
   geometry, update sequence fixups and mapping-pair bounds. CLI only; the MFT
-  diagnostic counts records, not file sizes. Unsupported cases fail closed.
+  diagnostic counts records and exposes partial stream totals only for self-contained, uncompressed file metadata. Unsupported cases are counted as unknown; no complete filesystem size claim.
 
 - Optional, versioned local index snapshots (512 MiB limit) with stale-state
   warnings, safe journal reconciliation for existing unaliased files, and a
   full-rescan requirement for unsupported changes.
 - Volume-aware bounded worker pools: rotating, nonrotating and unknown devices.
 - Read-only sequential and random file-level throughput and latency tests.
+
+- Read-only volume cluster allocation heatmap (elevation may be required).
+- Windows Storage provider resize preview, with protected/ambiguous targets
+  blocked. No actual partition operation can be executed.
+- Separate CI-only disposable VHD validation of provider operations.
 
 ## Important limitations
 
@@ -72,6 +77,8 @@ cargo build --release --bins
 # Only in an elevated shell, read-only NTFS diagnostics:
 .\target\release\md-bench.exe journal C:
 .\target\release\md-bench.exe mft C:
+.\target\release\md-bench.exe allocation C:
+.\target\release\md-bench.exe plan 1 2
 ```
 
 GitHub Actions tests on Windows, builds release executables and Inno Setup

@@ -1,5 +1,5 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
-use moledisk::{model,scan,index,history,duplicates,health,cache,readbench};
+use moledisk::{model,scan,index,history,duplicates,health,cache,readbench,allocation,planner};
 #[cfg(windows)] mod updater;
 #[cfg(windows)] use std::time::Instant;
 #[cfg(windows)] use moledisk::native;
@@ -16,7 +16,7 @@ const MUTED:Color32=Color32::from_rgb(146,163,181);
 const COLORS:[Color32;6]=[Color32::from_rgb(36,143,153),Color32::from_rgb(57,119,196),Color32::from_rgb(140,113,199),Color32::from_rgb(62,153,105),Color32::from_rgb(199,134,70),Color32::from_rgb(90,110,136)];
 
 #[derive(Clone,Copy,PartialEq,Eq)]
-enum Tab{Overview,Disks,Space,Search,History,Health,Bench,Settings}
+enum Tab{Overview,Disks,Space,Search,History,Health,Allocation,Planner,Bench,Settings}
 struct BenchResult{method:&'static str,ms:u128,files:u64,bytes:u64,errors:u64}
 struct App {
     tab:Tab,snapshot:Option<Snapshot>,inventory_rx:Option<Receiver<Snapshot>>,
@@ -27,6 +27,8 @@ struct App {
     health_rx:Option<Receiver<Vec<health::Health>>>,health_result:Vec<health::Health>,
     cache_path:Option<PathBuf>,cache_rx:Option<Receiver<Result<(Index,cache::Replay),String>>>,
     cache_save_rx:Option<Receiver<Result<(),String>>>,cache_status:String,cache_enabled:bool,cached:bool,
+    map_drive:String,map_rx:Option<Receiver<Result<(String,allocation::Map),String>>>,map_result:Option<Result<(String,allocation::Map),String>>,map_cancel:Arc<AtomicBool>,
+    plan_disk:String,plan_part:String,plan_size:String,plan_rx:Option<Receiver<Result<planner::Target,String>>>,plan_target:Option<Result<planner::Target,String>>,
     read_rx:Option<Receiver<Result<readbench::ResultSet,String>>>,read_result:Option<Result<readbench::ResultSet,String>>,
     history:history::History,history_path:Option<PathBuf>,history_status:String,save_history:bool,
     bench_path:String,bench_rx:Option<Receiver<Vec<BenchResult>>>,bench_results:Vec<BenchResult>,bench_cancel:Arc<AtomicBool>,
@@ -132,6 +134,8 @@ impl App{
         let mut a=Self{tab:Tab::Overview,snapshot:None,inventory_rx:None,scan_path:String::new(),scan_rx:None,scan_result:None,
             progress:Arc::new(Progress::default()),cancel:Arc::new(AtomicBool::new(false)),engine:Engine::Auto,folder:0,child_sort:vec![],
             search_term:String::new(),min_mb:"0".into(),search_rx:None,hits:vec![],dup_rx:None,dup_result:None,dup_cancel:Arc::new(AtomicBool::new(false)),health_rx:None,health_result:vec![],cache_path,cache_rx:None,cache_save_rx:None,cache_status:String::new(),cache_enabled,cached:false,read_rx:None,read_result:None,history,history_path,history_status,save_history,
+            map_drive:"C:".into(),map_rx:None,map_result:None,map_cancel:Arc::new(AtomicBool::new(false)),
+            plan_disk:"0".into(),plan_part:"1".into(),plan_size:String::new(),plan_rx:None,plan_target:None,
             bench_path:String::new(),bench_rx:None,bench_results:vec![],bench_cancel:Arc::new(AtomicBool::new(false)),
             #[cfg(windows)] updates:Updates::new(),};
         a.refresh(cc.egui_ctx.clone());if a.cache_enabled{a.load_cache(cc.egui_ctx.clone());}a
@@ -224,7 +228,83 @@ impl App{
             let _=tx.send(results);ctx.request_repaint();
         });
     }
+    fn start_map(&mut self,ctx:egui::Context){
+        if self.map_rx.is_some(){return;}
+        let drive=self.map_drive.trim().to_owned();self.map_cancel=Arc::new(AtomicBool::new(false));
+        let cancel=self.map_cancel.clone();let(tx,rx)=mpsc::channel();self.map_rx=Some(rx);self.map_result=None;
+        std::thread::spawn(move||{
+            #[cfg(windows)] let r=native::allocation_map(&drive,&cancel).map(|m|(drive,m)).map_err(|e|e.to_string());
+            #[cfg(not(windows))] let r=Err("Windows volume access required".into());
+            let _=tx.send(r);ctx.request_repaint();
+        });
+    }
+    fn query_plan(&mut self,ctx:egui::Context){
+        if self.plan_rx.is_some(){return;}
+        let(Ok(disk),Ok(part))=(self.plan_disk.trim().parse::<u32>(),self.plan_part.trim().parse::<u32>())else{
+            self.plan_target=Some(Err("Enter numeric disk and partition numbers".into()));return;
+        };
+        let(tx,rx)=mpsc::channel();self.plan_rx=Some(rx);self.plan_target=None;self.plan_size.clear();
+        std::thread::spawn(move||{let _=tx.send(planner::query(disk,part).map_err(|e|e.to_string()));ctx.request_repaint();});
+    }
+    fn map_ui(&mut self,ui:&mut egui::Ui,ctx:&egui::Context){
+        ui.heading("Volume allocation");
+        ui.label("Filesystem cluster occupancy, not physical NAND placement. Live volume changes can affect the result; administrator access may be required.");
+        ui.horizontal(|ui|{
+            ui.label("Drive letter");ui.add(egui::TextEdit::singleline(&mut self.map_drive).desired_width(90.0));
+            if self.map_rx.is_some(){ui.spinner();if ui.button("Cancel").clicked(){self.map_cancel.store(true,Ordering::Relaxed);}}
+            else if ui.button("Read allocation map").clicked(){self.start_map(ctx.clone());}
+        });
+        if let Some(result)=&self.map_result{match result{
+            Err(e)=>{ui.colored_label(Color32::LIGHT_YELLOW,e);},
+            Ok((drive,m))=>{
+                let used=m.bins.iter().map(|b|b.allocated).sum::<u64>();
+                ui.horizontal_wrapped(|ui|{stat(ui,"Volume",drive.clone());stat(ui,"Allocated",format!("{:.1}%",100.0*used as f64/m.total as f64));stat(ui,"Clusters",m.total.to_string());stat(ui,"Elapsed",format!("{} ms",m.elapsed_ms));});
+                let w=(ui.available_width()/16.0).max(12.0);let cell=w.min(44.0);
+                let(rect,_)=ui.allocate_exact_size(Vec2::new(cell*16.0,cell*16.0),Sense::hover());
+                for(k,b)in m.bins.iter().enumerate(){
+                    let r=egui::Rect::from_min_size(rect.min+Vec2::new((k%16)as f32*cell,(k/16)as f32*cell),Vec2::splat(cell)).shrink(1.5);
+                    let f=if b.clusters>0{b.allocated as f32/b.clusters as f32}else{0.0};
+                    let color=if b.clusters==0{BG}else{Color32::from_rgb((42.0+39.0*f)as u8,(51.0+153.0*f)as u8,(64.0+126.0*f)as u8)};
+                    ui.painter().rect_filled(r,2.0,color);
+                    ui.interact(r,ui.id().with(("cluster",k)),Sense::hover()).on_hover_text(format!("Range {} · {} / {} clusters allocated",k+1,b.allocated,b.clusters));
+                }
+                ui.label(RichText::new("Dark = free        Teal = allocated        Blank = outside volume").color(MUTED));
+            }
+        }}
+    }
+    fn planner_ui(&mut self,ui:&mut egui::Ui,ctx:&egui::Context){
+        ui.heading("Partition resize planner");
+        ui.label("Preview only. Uses Windows-supported size limits, blocks protected disks, and never modifies a partition.");
+        ui.horizontal_wrapped(|ui|{
+            ui.label("Disk");ui.add(egui::TextEdit::singleline(&mut self.plan_disk).desired_width(64.0));
+            ui.label("Partition");ui.add(egui::TextEdit::singleline(&mut self.plan_part).desired_width(64.0));
+            if ui.add_enabled(self.plan_rx.is_none(),egui::Button::new("Query partition")).clicked(){self.query_plan(ctx.clone());}
+            if self.plan_rx.is_some(){ui.spinner();}
+        });
+        if let Some(result)=&self.plan_target{match result{
+            Err(e)=>{ui.colored_label(Color32::LIGHT_YELLOW,e);},
+            Ok(t)=>{card(ui,|ui|{
+                ui.heading(format!("Disk {} / Partition {} · {}",t.disk_number,t.partition_number,t.model));
+                ui.label(format!("Offset {} · Current size {}",gib(t.offset),gib(t.size)));
+                ui.label(RichText::new(format!("Disk ID: {}
+Partition ID: {}",t.disk_id,t.partition_id)).small().color(MUTED));
+                if t.blocked{ui.colored_label(Color32::LIGHT_YELLOW,format!("Blocked: {}",t.reason));return;}
+                if let(Some(min),Some(max))=(t.minimum,t.maximum){
+                    ui.label(format!("Windows supports {} to {}",gib(min),gib(max)));
+                    ui.horizontal(|ui|{ui.label("Proposed size in MiB");ui.add(egui::TextEdit::singleline(&mut self.plan_size).desired_width(110.0));});
+                    if let Some(bytes)=self.plan_size.parse::<u64>().ok().and_then(|x|x.checked_mul(1024*1024)){
+                        match planner::resize(t,bytes){
+                            Ok(p)=>{ui.label(RichText::new(format!("{:?} by {} → {}",p.direction,gib(p.delta),gib(p.size))).strong().color(ACCENT));ui.label("This is a hypothetical preview, not an executable operation.");},
+                            Err(e)=>{ui.colored_label(Color32::LIGHT_YELLOW,e.to_string());}
+                        }
+                    }
+                }else{ui.label("No supported resize range.");}
+            });}
+        }}
+    }
     fn poll(&mut self,ctx:&egui::Context){
+        if let Some(rx)=&self.map_rx{match rx.try_recv(){Ok(r)=>{self.map_result=Some(r);self.map_rx=None;},Err(mpsc::TryRecvError::Disconnected)=>{self.map_rx=None;},Err(mpsc::TryRecvError::Empty)=>{}}}
+        if let Some(rx)=&self.plan_rx{match rx.try_recv(){Ok(r)=>{self.plan_target=Some(r);self.plan_rx=None;},Err(mpsc::TryRecvError::Disconnected)=>{self.plan_rx=None;},Err(mpsc::TryRecvError::Empty)=>{}}}
         if let Some(rx)=&self.inventory_rx{match rx.try_recv(){
             Ok(s)=>{self.snapshot=Some(s);self.inventory_rx=None;},
             Err(mpsc::TryRecvError::Disconnected)=>{self.inventory_rx=None;self.snapshot=Some(Snapshot{warnings:vec!["Inventory worker ended.".into()],..Default::default()});},
@@ -500,7 +580,7 @@ impl App{
         });
         card(ui,|ui|{
             ui.heading("Updates");ui.label(concat!("DiskForge ",env!("CARGO_PKG_VERSION")));
-            #[cfg(windows)] self.updates.ui(ui,ctx,self.scan_rx.is_none()&&self.bench_rx.is_none()&&self.dup_rx.is_none()&&self.health_rx.is_none()&&self.cache_rx.is_none()&&self.cache_save_rx.is_none()&&self.read_rx.is_none());
+            #[cfg(windows)] self.updates.ui(ui,ctx,self.scan_rx.is_none()&&self.bench_rx.is_none()&&self.dup_rx.is_none()&&self.health_rx.is_none()&&self.cache_rx.is_none()&&self.cache_save_rx.is_none()&&self.read_rx.is_none()&&self.map_rx.is_none()&&self.plan_rx.is_none());
             ui.hyperlink_to("GitHub repository","https://github.com/Jmole2667/DiskManager2.0");
             ui.label(RichText::new("Read-only build. No partition writes, file deletion, or telemetry.").color(MUTED));
         });
@@ -567,11 +647,11 @@ fn treemap(ui:&mut egui::Ui,idx:&Index,children:&[usize])->Option<usize>{
 impl eframe::App for App{
     fn update(&mut self,ctx:&egui::Context,_frame:&mut eframe::Frame){
         self.poll(ctx);
-        #[cfg(windows)] self.updates.tick(ctx,self.inventory_rx.is_none()&&self.scan_rx.is_none()&&(self.scan_result.is_none()||self.cached||(self.cache_enabled&&self.cache_status=="Local index saved"))&&self.bench_rx.is_none()&&self.dup_rx.is_none()&&self.health_rx.is_none()&&self.cache_rx.is_none()&&self.cache_save_rx.is_none()&&self.read_rx.is_none());
-        if self.inventory_rx.is_some()||self.scan_rx.is_some()||self.search_rx.is_some()||self.bench_rx.is_some()||self.dup_rx.is_some()||self.health_rx.is_some()||self.cache_rx.is_some()||self.cache_save_rx.is_some()||self.read_rx.is_some(){ctx.request_repaint_after(Duration::from_millis(150));}
+        #[cfg(windows)] self.updates.tick(ctx,self.inventory_rx.is_none()&&self.scan_rx.is_none()&&(self.scan_result.is_none()||self.cached||(self.cache_enabled&&self.cache_status=="Local index saved"))&&self.bench_rx.is_none()&&self.dup_rx.is_none()&&self.health_rx.is_none()&&self.cache_rx.is_none()&&self.cache_save_rx.is_none()&&self.read_rx.is_none()&&self.map_rx.is_none()&&self.plan_rx.is_none());
+        if self.inventory_rx.is_some()||self.scan_rx.is_some()||self.search_rx.is_some()||self.bench_rx.is_some()||self.dup_rx.is_some()||self.health_rx.is_some()||self.cache_rx.is_some()||self.cache_save_rx.is_some()||self.read_rx.is_some()||self.map_rx.is_some()||self.plan_rx.is_some(){ctx.request_repaint_after(Duration::from_millis(150));}
         egui::SidePanel::left("navigation").exact_width(183.0).resizable(false).frame(egui::Frame::new().fill(PANEL).inner_margin(12)).show(ctx,|ui|{
             ui.add_space(8.0);ui.label(RichText::new("DiskForge").size(24.0).strong().color(ACCENT));ui.add_space(16.0);
-            for(tab,label)in[(Tab::Overview,"Overview"),(Tab::Disks,"Disks & partitions"),(Tab::Space,"Space analyser"),(Tab::Search,"File search"),(Tab::History,"Storage history"),(Tab::Health,"Drive health"),(Tab::Bench,"Benchmarks"),(Tab::Settings,"Settings")]{
+            for(tab,label)in[(Tab::Overview,"Overview"),(Tab::Disks,"Disks & partitions"),(Tab::Space,"Space analyser"),(Tab::Search,"File search"),(Tab::History,"Storage history"),(Tab::Health,"Drive health"),(Tab::Allocation,"Allocation map"),(Tab::Planner,"Resize planner"),(Tab::Bench,"Benchmarks"),(Tab::Settings,"Settings")]{
                 ui.selectable_value(&mut self.tab,tab,label);
             }
             ui.separator();ui.label(RichText::new("READ-ONLY").small().color(ACCENT));ui.label(RichText::new(concat!("v",env!("CARGO_PKG_VERSION"))).small().color(MUTED));
@@ -579,7 +659,7 @@ impl eframe::App for App{
         egui::CentralPanel::default().show(ctx,|ui|match self.tab{
             Tab::Overview|Tab::Disks=>self.disks(ui,ctx),Tab::Space=>self.space(ui,ctx),Tab::Search=>self.search_ui(ui,ctx),
             Tab::History=>self.history_ui(ui),Tab::Bench=>self.bench_ui(ui,ctx),Tab::Settings=>self.settings(ui,ctx),
-            Tab::Health=>self.health_ui(ui,ctx)
+            Tab::Health=>self.health_ui(ui,ctx),Tab::Allocation=>self.map_ui(ui,ctx),Tab::Planner=>self.planner_ui(ui,ctx)
         });
     }
 }
