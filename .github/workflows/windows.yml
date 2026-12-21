@@ -26,6 +26,13 @@ jobs:
           persist-credentials: false
       - name: Set up Rust
         run: rustup default stable-x86_64-pc-windows-msvc
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.toml') }}
+          restore-keys: cargo-${{ runner.os }}-
       - name: Read stable version
         id: version
         shell: pwsh
@@ -36,7 +43,7 @@ jobs:
           if ($version -notmatch '^\d+\.\d+\.\d+$') { throw "Only stable version numbers are supported" }
           "version=$version" >> $env:GITHUB_OUTPUT
       - name: Test
-        run: cargo test --all-targets
+        run: cargo test --release --all-targets
       - name: Build optimised x64 executables
         run: cargo build --release --bins
       - name: Build installer
@@ -56,7 +63,7 @@ jobs:
         shell: pwsh
         run: |
           $dest = Join-Path $env:RUNNER_TEMP 'MoleDisk-smoke'
-          $setup = (Resolve-Path dist\MoleDisk-Setup.exe).Path
+          $setup = (Resolve-Path dist\DiskForge-Setup.exe).Path
           $proc = Start-Process $setup -ArgumentList @('/SP-', '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', ('/DIR="' + $dest + '"')) -PassThru -Wait
           if ($proc.ExitCode -ne 0) { throw "Installer exit code: $($proc.ExitCode)" }
           foreach ($file in @('moledisk.exe', 'md-bench.exe')) {
@@ -70,8 +77,11 @@ jobs:
       - name: Package checksum
         shell: pwsh
         run: |
-          $hash = (Get-FileHash dist\MoleDisk-Setup.exe -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  MoleDisk-Setup.exe" | Set-Content -Encoding ascii dist\MoleDisk-Setup.exe.sha256
+          Copy-Item dist\DiskForge-Setup.exe dist\MoleDisk-Setup.exe
+          foreach ($name in @('DiskForge-Setup.exe', 'MoleDisk-Setup.exe')) {
+            $hash = (Get-FileHash "dist/$name" -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $name" | Set-Content -Encoding ascii "dist/$name.sha256"
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: MoleDisk-windows-x64
@@ -109,8 +119,8 @@ jobs:
             echo "A draft $tag already exists. Review or remove it manually before retrying."
             exit 1
           fi
-          (cd dist && sha256sum -c MoleDisk-Setup.exe.sha256)
-          gh release create "$tag" --target "$COMMIT" --title "MoleDisk $tag" --draft \
-            --notes "Windows x64 per-user installer. Early read-only prototype. Unsigned executable; partition modifications and MFT scans are not implemented." \
-            dist/MoleDisk-Setup.exe dist/MoleDisk-Setup.exe.sha256
+          (cd dist && sha256sum -c DiskForge-Setup.exe.sha256 && sha256sum -c MoleDisk-Setup.exe.sha256)
+          gh release create "$tag" --target "$COMMIT" --title "DiskForge $tag" --draft \
+            --notes "Windows x64 per-user installer. Read-only disk inventory and native batched directory scan. Unsigned executable. Legacy installer asset retained for migration from MoleDisk 0.1." \
+            dist/DiskForge-Setup.exe dist/DiskForge-Setup.exe.sha256 dist/MoleDisk-Setup.exe dist/MoleDisk-Setup.exe.sha256
           gh release edit "$tag" --draft=false --latest

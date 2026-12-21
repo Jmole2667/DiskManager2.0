@@ -10,7 +10,7 @@ use tempfile::TempDir;
 
 const API: &str = "https://api.github.com/repos/Jmole2667/DiskManager2.0/releases/latest";
 const DOWNLOAD: &str = "https://github.com/Jmole2667/DiskManager2.0/releases/download";
-const NAME: &str = "MoleDisk-Setup.exe";
+const NAME: &str = "DiskForge-Setup.exe";
 const MAX_BYTES: u64 = 150 * 1024 * 1024;
 const MAX_METADATA: u64 = 1024 * 1024;
 pub const INTERVAL: Duration = Duration::from_secs(15 * 60);
@@ -79,7 +79,7 @@ fn matches_file(path: &std::path::Path, digest: &str, size: u64) -> Result<()> {
 }
 pub fn check() -> Result<Option<Pending>> {
     let client = Client::builder()
-        .user_agent(concat!("MoleDisk/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("DiskForge/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(120))
         .redirect(Policy::custom(|attempt| {

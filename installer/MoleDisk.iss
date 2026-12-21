@@ -4,13 +4,13 @@
 
 [Setup]
 AppId={{E88A1FA4-46CA-4ABD-9E63-B44E8B8F3CA1}
-AppName=MoleDisk
+AppName=DiskForge
 AppVersion={#AppVersion}
 AppPublisher=Jack Mole
 AppPublisherURL=https://github.com/Jmole2667/DiskManager2.0
 AppUpdatesURL=https://github.com/Jmole2667/DiskManager2.0/releases
 DefaultDirName={localappdata}\MoleDisk
-DefaultGroupName=MoleDisk
+DefaultGroupName=DiskForge
 DisableDirPage=yes
 DisableProgramGroupPage=yes
 UsePreviousAppDir=no
@@ -18,7 +18,7 @@ PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 OutputDir=..\dist
-OutputBaseFilename=MoleDisk-Setup
+OutputBaseFilename=DiskForge-Setup
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
@@ -31,15 +31,20 @@ Source: "..\target\release\moledisk.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\target\release\md-bench.exe"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{group}\MoleDisk"; Filename: "{app}\moledisk.exe"
-Name: "{group}\Uninstall MoleDisk"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\MoleDisk"; Filename: "{app}\moledisk.exe"; Tasks: desktopicon
+Name: "{group}\DiskForge"; Filename: "{app}\moledisk.exe"
+Name: "{group}\Uninstall DiskForge"; Filename: "{uninstallexe}"
+Name: "{autodesktop}\DiskForge"; Filename: "{app}\moledisk.exe"; Tasks: desktopicon
+
+[InstallDelete]
+Type: files; Name: "{userprograms}\MoleDisk\MoleDisk.lnk"
+Type: files; Name: "{userprograms}\MoleDisk\Uninstall MoleDisk.lnk"
+Type: files; Name: "{userdesktop}\MoleDisk.lnk"
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a desktop shortcut"; Flags: unchecked
 
 [Run]
-Filename: "{app}\moledisk.exe"; Description: "Launch MoleDisk"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\moledisk.exe"; Description: "Launch DiskForge"; Flags: nowait postinstall skipifsilent
 Filename: "{app}\moledisk.exe"; Flags: nowait skipifnotsilent; Check: IsAutoUpdate
 
 [Code]

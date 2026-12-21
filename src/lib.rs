@@ -2,3 +2,7 @@ pub mod model;
 pub mod scan;
 #[cfg(windows)]
 pub mod native;
+pub mod index;
+#[cfg(windows)]
+mod bulk;
+pub mod history;
